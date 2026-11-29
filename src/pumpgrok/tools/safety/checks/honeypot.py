@@ -301,7 +301,7 @@ def _blocked(
     return None
 
 
-async def _resolved_lamports(probe: HoneypotProbe) -> int | None:
+async def resolve_probe_lamports(probe: HoneypotProbe) -> int | None:
     """Positive lamports, or ``None`` when a required price is missing."""
     if probe.bankroll_usdc is not None:
         price = probe.sol_price_usdc
@@ -343,13 +343,16 @@ async def run_honeypot_check(
     mint: str,
     metadata: dict[str, Any] | None,
     probe: HoneypotProbe | None,
+    size_lamports: int | None = None,
 ) -> HoneypotOutcome:
     """Quote a buy of the intended position, then a sell of the tokens received."""
     blocked = _blocked(metadata, probe)
     if blocked is not None:
         return blocked
     assert probe is not None
-    lamports = await _resolved_lamports(probe)
+    lamports = size_lamports if size_lamports is not None and size_lamports > 0 else None
+    if lamports is None:
+        lamports = await resolve_probe_lamports(probe)
     if lamports is None or lamports <= 0:
         if probe.bankroll_usdc is not None:
             reason = "SOL/USDC price unavailable; honeypot size not invented"

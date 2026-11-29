@@ -112,6 +112,14 @@ def _handler(*, freeze_live: bool, supply: str, holders_ok: bool):
             result = {"context": {"slot": 9}, "value": {"amount": supply, "decimals": 6}}
         elif method == "getSignaturesForAddress":
             result = [{"signature": "d1", "slot": 1, "blockTime": _NOW - 100}]
+        elif method == "getSlot":
+            result = 1_000_000
+        elif method == "getTransaction":
+            result = {
+                "slot": 1,
+                "meta": {"err": None, "logMessages": []},
+                "transaction": {"message": {"accountKeys": [], "instructions": []}},
+            }
         else:
             raise AssertionError(f"unexpected method {method}")
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})

@@ -26,7 +26,11 @@ def test_threshold_defaults_match_review_values() -> None:
     assert thresholds.liquidity_multiple_min == 10.0
     assert thresholds.creator_share_veto == 0.25
     assert thresholds.top5_share_veto == 0.80
-    assert len(SafetyThresholds.model_fields) == 11
+    assert thresholds.deployer_warn_launches == 3.0
+    assert thresholds.deployer_fail_launches == 10.0
+    assert thresholds.deployer_fail_window_days == 1.0
+    assert thresholds.deployer_fail_rugs == 1.0
+    assert len(SafetyThresholds.model_fields) == 15
 
 
 def test_settings_carries_safety_section() -> None:
@@ -52,7 +56,9 @@ def test_overlays_pin_safety_thresholds() -> None:
         thresholds = data["safety"]["thresholds"]
         assert thresholds["kill_below_score"] == 40.0
         assert thresholds["conditional_below_score"] == 70.0
-        assert len(thresholds) == 11
+        assert thresholds["deployer_warn_launches"] == 3.0
+        assert thresholds["deployer_fail_launches"] == 10.0
+        assert len(thresholds) == 15
 
 
 def test_env_overrides_overlay_threshold(monkeypatch) -> None:

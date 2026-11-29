@@ -155,6 +155,8 @@ def _rpc() -> RpcClient:
                 result = [{"signature": "t1", "slot": 3, "blockTime": _NOW - 50}]
             else:
                 result = []
+        elif method == "getSlot":
+            result = 1_000_000
         elif method == "getTransaction":
             result = _TRANSFER_TX
         elif method == "getRecentPrioritizationFees":
@@ -268,10 +270,13 @@ async def test_top_holders_excludes_curve_accounts() -> None:
 
 async def test_deployer_history_counts_window() -> None:
     out = await _run("onchain.deployer_history", DeployerHistoryIn(creator=CREATOR))
-    assert out.tokens_seen == 2
-    assert out.recent_signatures == ["d1", "d2"]
+    assert out.tokens_seen == 0
+    assert out.recent_signatures == []
+    assert out.mints == []
     assert out.is_known_bad is False
-    assert out.first_seen_at is not None
+    assert out.first_seen_at is None
+    assert out.truncated is False
+    assert out.undetermined is False
 
 
 async def test_large_transfers_flags_whale_sell() -> None:

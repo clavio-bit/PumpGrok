@@ -17,9 +17,12 @@ Nothing raised or logged here carries an endpoint URL, a header value, or
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -83,13 +86,46 @@ class _BadBody(Exception):
     """Internal: an endpoint returned malformed JSON; try the next one."""
 
 
+class _RateLimited(Exception):
+    """JSON-RPC rate-limit code. Retried like HTTP 429. Carries no URL or body."""
+
+
+class _CallBudget:
+    """Logical ``call`` cap for one report. Retries do not increment ``used``."""
+
+    __slots__ = ("limit", "used")
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.used = 0
+
+
+_CALL_BUDGET: ContextVar[_CallBudget | None] = ContextVar("pumpgrok_rpc_call_budget", default=None)
+
+#: In-flight HTTP posts per client. A score report must not burst the provider.
+DEFAULT_MAX_CONCURRENCY = 4
+# Helius returns these on HTTP 200 when the key is rate-limited. -32005 stays
+# a failover (node unhealthy), matching the existing client contract.
+_RATE_LIMIT_CODES = frozenset({429, -32429})
+
+
+def _error_code(data: dict[str, Any]) -> int | None:
+    error = data.get("error")
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    if isinstance(code, bool) or not isinstance(code, int):
+        return None
+    return code
+
+
 def _retriable_rpc_error(exc: BaseException) -> bool:
-    """Retry only timeouts, HTTP 5xx and 429 (catalog section 0).
+    """Retry only timeouts, HTTP 5xx, HTTP 429, and JSON-RPC rate-limit codes.
 
     4xx (including unknown-method -32601 surfaced as HTTP) and connection
     errors fail over to the next endpoint immediately, without retry delay.
     """
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, _RateLimited | httpx.TimeoutException):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
@@ -135,6 +171,7 @@ class RpcClient:
         timeout_seconds: float = 15.0,
         max_attempts_per_endpoint: int = 3,
         retry: RetryPolicy | None = None,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     ) -> None:
         if not endpoints:
             raise RpcError("rpc misconfigured: no endpoints")
@@ -157,6 +194,26 @@ class RpcClient:
                 max_s=5.0,
             )
         self._retry = retry
+        self._concurrency = asyncio.Semaphore(max(1, max_concurrency))
+
+    @contextmanager
+    def request_budget(self, limit: int) -> Iterator[None]:
+        """Cap logical ``call``s in this task. Each ``call`` counts once, not each retry."""
+        if limit < 1:
+            raise RpcError("rpc budget misconfigured")
+        token = _CALL_BUDGET.set(_CallBudget(limit))
+        try:
+            yield
+        finally:
+            _CALL_BUDGET.reset(token)
+
+    def _take_budget(self, method: str) -> None:
+        budget = _CALL_BUDGET.get()
+        if budget is None:
+            return
+        if budget.used >= budget.limit:
+            raise RpcError(f"rpc budget exhausted method={method} limit={budget.limit}")
+        budget.used += 1
 
     @property
     def clock(self) -> Clock:
@@ -182,18 +239,21 @@ class RpcClient:
         return {"x-api-key": self._api_key.get_secret_value()}
 
     async def _post_once(self, endpoint: str, method: str, params: list[Any], index: int) -> Any:
-        resp = await self._client.post(
-            endpoint,
-            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-            headers=self._headers(endpoint, index),
-            timeout=self._timeout_seconds,
-        )
+        async with self._concurrency:
+            resp = await self._client.post(
+                endpoint,
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                headers=self._headers(endpoint, index),
+                timeout=self._timeout_seconds,
+            )
         resp.raise_for_status()
         try:
             data = resp.json()
         except ValueError as exc:
             raise _BadBody(f"rpc bad body method={method}") from exc
         if isinstance(data, dict) and "error" in data:
+            if _error_code(data) in _RATE_LIMIT_CODES:
+                raise _RateLimited
             raise RpcError(f"rpc error for method={method}")
         if isinstance(data, dict):
             return data.get("result")
@@ -202,12 +262,17 @@ class RpcClient:
     async def call(self, method: str, params: list[Any]) -> Any:
         """POST ``method`` to each endpoint in order; first success wins.
 
-        Timeouts, HTTP 5xx and 429 retry per endpoint from the calling tool's
-        RetryPolicy (j4/j5/j8); 4xx and connection errors fail over immediately.
-        An RPC-level ``error`` fails over immediately; a malformed body fails
+        Timeouts, HTTP 5xx, HTTP 429, and JSON-RPC rate-limit codes retry per
+        endpoint (default 3 attempts, exponential backoff with seeded jitter).
+        Other 4xx and connection errors fail over immediately. A check sees a
+        failure only after those retries are exhausted. An RPC-level ``error``
+        that is not a rate limit fails over immediately; a malformed body fails
         over and becomes :class:`DataStale` when every endpoint is malformed.
-        Failures raise :class:`RpcError` with no URL, header, or exception text.
+        ``request_budget`` caps logical calls for one report. In-flight posts
+        are capped by ``max_concurrency``. Failures raise :class:`RpcError`
+        with no URL, header, or exception text.
         """
+        self._take_budget(method)
         bad_bodies = 0
         for index, endpoint in enumerate(self._endpoints):
             try:
@@ -228,7 +293,7 @@ class RpcClient:
             except _BadBody:
                 bad_bodies += 1
                 continue
-            except (httpx.HTTPError, RetryError):
+            except (_RateLimited, httpx.HTTPError, RetryError):
                 continue
         if bad_bodies == len(self._endpoints):
             raise DataStale(f"rpc bad body method={method} endpoints={len(self._endpoints)}")

@@ -58,7 +58,7 @@ PINNED_SECTION_DIGESTS: dict[str, str] = {
     "filter": "72883161750cfff0c4689337fd3b1814ddee7e64ccf3844b49dde34b7520ef66",
     # 2026-11-19: honeypot size derives from the USDC bankroll at a live SOL price.
     # 2026-11-19: position watch interval and per-poll cap.
-    "safety": "f2c021c1de1ae6382467cb8b4cce960adb9ff71b0ea4efbbc3028699d1efcf53",
+    "safety": "2dd9f9a6793544ec8df518fd499dcd291f8ddf0c260d0cfc62fae9bb6a6da1d8",
     "scoring": "402e94eb3d94528d8823e3682ad940df7f9abc18800edd8da3ac86d5856cde08",
     # 2026-11-19: SL 20, TP 60, trail 25, hold 1800s (operator risk-limits note).
     "exits": "e200c162957e24bf42cf262f6e76fd36010c857040c175ceee2d58b08817224e",

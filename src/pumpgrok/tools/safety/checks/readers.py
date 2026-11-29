@@ -19,6 +19,16 @@ _BURN_OWNERS = frozenset(
     }
 )
 _LP_WEIGHT = Decimal("0.15")
+# Token-2022 extensions that can seize, freeze, or block a transfer.
+_DANGEROUS_EXTENSIONS = frozenset(
+    {
+        "permanentDelegate",
+        "transferHook",
+        "nonTransferable",
+        "defaultAccountState",
+        "mintCloseAuthority",
+    }
+)
 
 
 def _lp_row(
@@ -233,7 +243,7 @@ def _top10_detail(top: dict[str, Any]) -> str:
 
 
 def check_top10_concentration(top: dict[str, Any], thresholds: SafetyThresholds) -> CheckResult:
-    """Fail/warn/pass the top-10 supply share. A blind reason is not a score."""
+    """Fail/warn/pass the top-10 supply share. A missing share is BLIND, not zero."""
     blind = top.get("blind_reason")
     if isinstance(blind, str) and blind.strip():
         return CheckResult(
@@ -244,7 +254,17 @@ def check_top10_concentration(top: dict[str, Any], thresholds: SafetyThresholds)
             weight=Decimal("0.15"),
             reason=blind.strip(),
         )
-    share = Decimal(str(top.get("top10_share", "0"))) * Decimal(100)
+    raw_share = top.get("top10_share")
+    if "top10_share" not in top or raw_share is None:
+        return CheckResult(
+            id="top10_concentration",
+            status="blind",
+            value=None,
+            threshold=None,
+            weight=Decimal("0.15"),
+            reason="top-10 share was not read",
+        )
+    share = Decimal(str(raw_share)) * Decimal(100)
     pct = float(share)
     status: Literal["fail", "warn", "pass"]
     if pct >= thresholds.top10_concentration_fail_pct:
@@ -263,54 +283,150 @@ def check_top10_concentration(top: dict[str, Any], thresholds: SafetyThresholds)
     )
 
 
-def check_deployer_history(dep: dict[str, Any]) -> CheckResult:
-    """Fail adjudicated-bad creators; warn prolific ones; pass the rest."""
-    if bool(dep.get("is_known_bad")) or int(dep.get("rugs", 0)) > 0:
-        return CheckResult(
-            id="deployer_history",
-            status="fail",
-            value=True,
-            threshold="no known rugs",
-            weight=Decimal("0.10"),
-            reason="creator record shows known-bad history",
-        )
-    seen = int(dep.get("tokens_seen", 0))
-    truncated = bool(dep.get("truncated"))
-    if truncated:
-        return CheckResult(
-            id="deployer_history",
-            status="warn",
-            value=seen,
-            threshold=3,
-            weight=Decimal("0.10"),
-            reason=(
-                f"at least {seen} signatures in the window; "
-                "scan budget exhausted before the lookback ended"
-            ),
-        )
-    if seen >= 3:
-        return CheckResult(
-            id="deployer_history",
-            status="warn",
-            value=seen,
-            threshold=3,
-            weight=Decimal("0.10"),
-            reason=(f"creator has {seen} signatures in the window; serial-launcher caution"),
-        )
+def _count(dep: dict[str, Any], key: str) -> int | None:
+    if key not in dep:
+        return None
+    value = dep[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _deployer_row(
+    status: Literal["pass", "warn", "fail", "blind"],
+    *,
+    value: float | bool | None,
+    threshold: str | float,
+    reason: str,
+) -> CheckResult:
     return CheckResult(
         id="deployer_history",
-        status="pass",
-        value=seen,
-        threshold=3,
+        status=status,
+        value=value,
+        threshold=threshold,
         weight=Decimal("0.10"),
-        reason="no known-bad creator history in the window",
+        reason=reason,
     )
 
 
+def _abusive_reason(rugs: int, short: int, active: SafetyThresholds) -> str | None:
+    if rugs >= active.deployer_fail_rugs:
+        return f"creator has {rugs} prior launches whose curve account is closed"
+    if short >= active.deployer_fail_launches:
+        window = active.deployer_fail_window_days
+        return f"creator has {short} launches in {window:g} days"
+    return None
+
+
+def check_deployer_history(
+    dep: dict[str, Any], thresholds: SafetyThresholds | None = None
+) -> CheckResult:
+    """Fail abusive launch patterns; warn at the serial-launcher count; else pass.
+
+    ``tokens_seen`` is confirmed pump.fun creates, not signatures. A missing
+    count, a truncated scan that has not reached the warn threshold, or a rug
+    status that could not be read is BLIND.
+    """
+    active = thresholds if thresholds is not None else SafetyThresholds()
+    seen = _count(dep, "tokens_seen")
+    rugs = _count(dep, "rugs")
+    short = _count(dep, "fail_window_launches")
+    if seen is None or rugs is None or short is None:
+        return _deployer_row(
+            "blind",
+            value=None,
+            threshold=active.deployer_warn_launches,
+            reason="deployer launch count is missing",
+        )
+    abusive = _abusive_reason(rugs, short, active)
+    if abusive is not None:
+        return _deployer_row(
+            "fail",
+            value=True,
+            threshold="no abusive launch pattern",
+            reason=abusive,
+        )
+    if dep.get("undetermined"):
+        return _deployer_row(
+            "blind",
+            value=float(seen),
+            threshold=active.deployer_warn_launches,
+            reason=f"at least {seen} launches; launch or rug status could not be determined",
+        )
+    if dep.get("truncated"):
+        return _truncated_deployer(seen, active)
+    if seen >= active.deployer_warn_launches:
+        return _deployer_row(
+            "warn",
+            value=float(seen),
+            threshold=active.deployer_warn_launches,
+            reason=f"creator has {seen} launches in the slot window; serial-launcher caution",
+        )
+    return _deployer_row(
+        "pass",
+        value=float(seen),
+        threshold=active.deployer_warn_launches,
+        reason=f"no known-bad creator history in the slot window; {seen} launches",
+    )
+
+
+def _truncated_deployer(seen: int, active: SafetyThresholds) -> CheckResult:
+    if seen >= active.deployer_warn_launches:
+        return _deployer_row(
+            "warn",
+            value=float(seen),
+            threshold=active.deployer_warn_launches,
+            reason=(
+                f"at least {seen} launches in the slot window; "
+                "scan budget exhausted before the window ended"
+            ),
+        )
+    return _deployer_row(
+        "blind",
+        value=float(seen),
+        threshold=active.deployer_warn_launches,
+        reason=(
+            f"at least {seen} launches; scan truncated before the warn threshold could be decided"
+        ),
+    )
+
+
+def _extension_name(item: object) -> str | None:
+    if isinstance(item, dict):
+        name = item.get("extension")
+        return name if isinstance(name, str) and name else None
+    if not isinstance(item, str) or not item:
+        return None
+    for dangerous in _DANGEROUS_EXTENSIONS:
+        if dangerous in item:
+            return dangerous
+    return item
+
+
 def check_token2022_extensions(meta: dict[str, Any]) -> CheckResult:
-    """Warn when transfer-hook-style extensions are present."""
-    extensions = meta.get("extensions") or []
-    count = len(extensions)
+    """Fail dangerous Token-2022 extensions. A missing list is BLIND, not empty."""
+    if "extensions" not in meta or not isinstance(meta.get("extensions"), list):
+        return CheckResult(
+            id="token2022_extensions",
+            status="blind",
+            value=None,
+            threshold="no dangerous extension",
+            weight=Decimal("0.05"),
+            reason="token-2022 extension list was not read",
+        )
+    names = [name for item in meta["extensions"] if (name := _extension_name(item))]
+    dangerous = [name for name in names if name in _DANGEROUS_EXTENSIONS]
+    if dangerous:
+        listed = ", ".join(dangerous)
+        return CheckResult(
+            id="token2022_extensions",
+            status="fail",
+            value=float(len(dangerous)),
+            threshold="no dangerous extension",
+            weight=Decimal("0.05"),
+            reason=f"dangerous token-2022 extensions: {listed}",
+        )
+    count = len(names)
     return CheckResult(
         id="token2022_extensions",
         status="warn" if count else "pass",
@@ -355,11 +471,11 @@ def check_liquidity_depth(
     if intended_size_lamports <= 0:
         return CheckResult(
             id="liquidity_depth",
-            status="pass",
-            value=float("inf"),
+            status="blind",
+            value=None,
             threshold=thresholds.liquidity_multiple_min,
             weight=Decimal("0.15"),
-            reason=f"no intended size; depth check vacuous{suffix}",
+            reason=f"intended size is missing or not positive; depth check is blind{suffix}",
         )
     multiple = liquidity / intended_size_lamports
     status: Literal["fail", "warn", "pass"]
@@ -375,5 +491,8 @@ def check_liquidity_depth(
         value=multiple,
         threshold=thresholds.liquidity_multiple_min,
         weight=Decimal("0.15"),
-        reason=f"liquidity is {multiple:.1f}x the intended size{suffix}",
+        reason=(
+            f"liquidity is {multiple:.1f}x the intended size of "
+            f"{intended_size_lamports} lamports{suffix}"
+        ),
     )

@@ -78,6 +78,13 @@ class SafetyThresholds(BaseModel):
     top5_share_veto: float = Field(default=0.80, ge=0)
     kill_below_score: float = Field(default=40.0, ge=0)
     conditional_below_score: float = Field(default=70.0, ge=0)
+    # Serial-launcher caution inside the deployer lookback.
+    deployer_warn_launches: float = Field(default=3.0, ge=0)
+    # Abusive burst: this many confirmed creates inside deployer_fail_window_days.
+    deployer_fail_launches: float = Field(default=10.0, ge=0)
+    deployer_fail_window_days: float = Field(default=1.0, ge=0)
+    # A closed bonding curve on a prior create is a rug. This many rugs FAIL.
+    deployer_fail_rugs: float = Field(default=1.0, ge=0)
 
 
 class SafetySettings(BaseModel):
