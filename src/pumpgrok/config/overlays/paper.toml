@@ -69,6 +69,10 @@ creator_share_veto = 0.25
 top5_share_veto = 0.80
 kill_below_score = 40.0
 conditional_below_score = 70.0
+deployer_warn_launches = 3.0
+deployer_fail_launches = 10.0
+deployer_fail_window_days = 1.0
+deployer_fail_rugs = 1.0
 
 [scoring.weights]
 audit = 0.30

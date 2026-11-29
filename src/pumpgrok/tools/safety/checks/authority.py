@@ -11,9 +11,29 @@ from typing import Any
 from pumpgrok.tools.safety.checks import CheckResult
 
 
+def _authority_present(auth: dict[str, Any], key: str) -> bool | None:
+    """True or false when the flag was read. ``None`` when the input is missing."""
+    value = auth.get(key)
+    if key not in auth or not isinstance(value, bool):
+        return None
+    return value
+
+
 def check_mint_authority(auth: dict[str, Any]) -> CheckResult:
-    """Pass when the mint authority is revoked; fail while one is live."""
-    live = bool(auth.get("has_mint_authority"))
+    """Pass when the mint authority is revoked; fail while one is live.
+
+    A missing flag is BLIND. It is not treated as revoked.
+    """
+    live = _authority_present(auth, "has_mint_authority")
+    if live is None:
+        return CheckResult(
+            id="mint_authority",
+            status="blind",
+            value=None,
+            threshold="revoked",
+            weight=Decimal("0.15"),
+            reason="mint authority was not read",
+        )
     return CheckResult(
         id="mint_authority",
         status="fail" if live else "pass",
@@ -29,8 +49,20 @@ def check_mint_authority(auth: dict[str, Any]) -> CheckResult:
 
 
 def check_freeze_authority(auth: dict[str, Any]) -> CheckResult:
-    """Pass when the freeze authority is revoked; fail while one is live."""
-    live = bool(auth.get("has_freeze_authority"))  # pragma: allowlist secret: RPC field name
+    """Pass when the freeze authority is revoked; fail while one is live.
+
+    A missing flag is BLIND. It is not treated as revoked.
+    """
+    live = _authority_present(auth, "has_freeze_authority")
+    if live is None:
+        return CheckResult(
+            id="freeze_authority",
+            status="blind",
+            value=None,
+            threshold="revoked",
+            weight=Decimal("0.15"),
+            reason="freeze authority was not read",
+        )
     return CheckResult(
         id="freeze_authority",
         status="fail" if live else "pass",

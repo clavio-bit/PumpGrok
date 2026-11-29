@@ -57,7 +57,11 @@ from pumpgrok.tools.safety.checks import (
     CheckResult,
 )
 from pumpgrok.tools.safety.checks.authority import check_freeze_authority, check_mint_authority
-from pumpgrok.tools.safety.checks.honeypot import HoneypotProbe, run_honeypot_check
+from pumpgrok.tools.safety.checks.honeypot import (
+    HoneypotProbe,
+    resolve_probe_lamports,
+    run_honeypot_check,
+)
 from pumpgrok.tools.safety.checks.readers import (
     check_deployer_history,
     check_liquidity_depth,
@@ -168,8 +172,15 @@ _LOWER_IS_STRICTER: frozenset[str] = frozenset(
         "top10_concentration_fail_pct",
         "creator_share_veto",
         "top5_share_veto",
+        "deployer_warn_launches",
+        "deployer_fail_launches",
+        "deployer_fail_window_days",
+        "deployer_fail_rugs",
     }
 )
+
+# Logical RPC calls for one score, including a bounded deployer scan.
+REPORT_REQUEST_BUDGET = 96
 
 
 def _stricter(key: str, configured: float, requested: float) -> float:
@@ -282,7 +293,12 @@ async def _resolve_creator(
 
 
 async def _read_all(
-    inp: ScoreReportIn, rpc: RpcClient, runnable: list[CheckId], *, intended_lamports: int
+    inp: ScoreReportIn,
+    rpc: RpcClient,
+    runnable: list[CheckId],
+    *,
+    intended_lamports: int,
+    thresholds: SafetyThresholds,
 ) -> _Readings:
     """Run only the readers the runnable checks need, in the fixed reader order."""
     needed: set[str] = set(runnable)
@@ -311,7 +327,15 @@ async def _read_all(
     )
     creator = await _resolve_creator(inp, rpc, lp) if "deployer_history" in needed else inp.creator
     dep = (
-        await _fetch(run_deployer_history(DeployerHistoryIn(creator=creator), rpc))
+        await _fetch(
+            run_deployer_history(
+                DeployerHistoryIn(creator=creator),
+                rpc,
+                fail_launches=int(thresholds.deployer_fail_launches),
+                fail_window_days=int(thresholds.deployer_fail_window_days),
+                fail_rugs=int(thresholds.deployer_fail_rugs),
+            )
+        )
         if "deployer_history" in needed and creator is not None
         else None
     )
@@ -427,7 +451,7 @@ def _reader_rows(
                 _reader_row(
                     "deployer_history",
                     readings.dep,
-                    check_deployer_history,
+                    lambda dep: check_deployer_history(dep, active),
                     clock,
                     weight=Decimal("0.10"),
                     blind_reason="creator window unreadable",
@@ -604,6 +628,18 @@ async def _append_transfer_tax(
     )
 
 
+async def _intended_lamports(inp: ScoreReportIn, honeypot: HoneypotProbe | None) -> int:
+    """Caller size, else the honeypot probe resolved once. ``0`` means unknown."""
+    if inp.intended_size_lamports > 0:
+        return inp.intended_size_lamports
+    if honeypot is None:
+        return 0
+    resolved = await resolve_probe_lamports(honeypot)
+    if resolved is None or resolved <= 0:
+        return 0
+    return resolved
+
+
 async def _append_honeypot(
     inp: ScoreReportIn,
     runnable: list[CheckId],
@@ -613,11 +649,15 @@ async def _append_honeypot(
     *,
     honeypot: HoneypotProbe | None,
     clock: Clock,
+    intended_lamports: int,
 ) -> None:
     """Score the required Jupiter sell probe when the caller asked for it."""
     if "honeypot" not in runnable:
         return
-    outcome = await run_honeypot_check(mint=inp.mint, metadata=readings.meta, probe=honeypot)
+    size = intended_lamports if intended_lamports > 0 else None
+    outcome = await run_honeypot_check(
+        mint=inp.mint, metadata=readings.meta, probe=honeypot, size_lamports=size
+    )
     _insert_by_checklist(rows, outcome.result)
     evidence.append(
         Evidence(check="honeypot", source=outcome.source, slot=None, fetched_at=utcnow(clock))
@@ -640,17 +680,25 @@ async def run_score_report(
     runnable = [c for c in CHECK_IDS if c in wanted and c not in ADVISORY_IDS]
 
     evidence: list[Evidence] = []
-    intended = inp.intended_size_lamports
-    if intended <= 0 and honeypot is not None and honeypot.probe_lamports > 0:
-        intended = honeypot.probe_lamports
-    readings = await _read_all(inp, rpc, runnable, intended_lamports=intended)
-    rows = _reader_rows(
-        inp, runnable, readings, active, evidence, clock=rpc.clock, intended_lamports=intended
-    )
-    await _append_transfer_tax(inp, runnable, rows, evidence, rpc=rpc, thresholds=active)
-    await _append_honeypot(
-        inp, runnable, readings, rows, evidence, honeypot=honeypot, clock=rpc.clock
-    )
+    with rpc.request_budget(REPORT_REQUEST_BUDGET):
+        intended = await _intended_lamports(inp, honeypot)
+        readings = await _read_all(
+            inp, rpc, runnable, intended_lamports=intended, thresholds=active
+        )
+        rows = _reader_rows(
+            inp, runnable, readings, active, evidence, clock=rpc.clock, intended_lamports=intended
+        )
+        await _append_transfer_tax(inp, runnable, rows, evidence, rpc=rpc, thresholds=active)
+        await _append_honeypot(
+            inp,
+            runnable,
+            readings,
+            rows,
+            evidence,
+            honeypot=honeypot,
+            clock=rpc.clock,
+            intended_lamports=intended,
+        )
     rows.extend(_advisory_rows(wanted, evidence, rpc.clock))
 
     score = _score(rows)

@@ -55,6 +55,25 @@ def _curve_b64() -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
+def _required_history(method: str) -> object:
+    found = _history_result(method)
+    if found is None:
+        raise AssertionError(f"unexpected method {method}")
+    return found
+
+
+def _history_result(method: str) -> object | None:
+    if method == "getSlot":
+        return 1_000_000
+    if method == "getTransaction":
+        return {
+            "slot": 1,
+            "meta": {"err": None, "logMessages": []},
+            "transaction": {"message": {"accountKeys": [], "instructions": []}},
+        }
+    return None
+
+
 def _handler(
     *, holders_ok: bool = True, jsonparsed_ok: bool = True, signatures_ok: bool = True
 ) -> Callable[[httpx.Request], httpx.Response]:
@@ -118,7 +137,7 @@ def _handler(
                 )
             result = [{"signature": "d1", "slot": 1, "blockTime": _NOW - 100}]
         else:
-            raise AssertionError(f"unexpected method {method}")
+            result = _required_history(method)
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
 
     return handler

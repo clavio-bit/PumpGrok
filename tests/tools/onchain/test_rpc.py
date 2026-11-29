@@ -7,6 +7,7 @@ elapsed time.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import sys
@@ -24,6 +25,7 @@ from pumpgrok.core.errors import DataStale
 from pumpgrok.core.tool import RetryPolicy
 from pumpgrok.replay.clock import WallClock
 from pumpgrok.tools.onchain.rpc import RpcClient, RpcError, _SeededWait
+from pumpgrok.tools.safety.score_report import ScoreReportIn, run_score_report
 
 TINY = RetryPolicy(attempts=3, base_s=0.01, max_s=0.02)
 
@@ -36,6 +38,7 @@ def _rpc(
     api_key: SecretStr | None = None,
     api_key_hosts: list[str] | None = None,
     seed: int = 7,
+    max_concurrency: int = 4,
 ) -> RpcClient:
     transport = httpx.MockTransport(handler)  # type: ignore[arg-type]
     client = httpx.AsyncClient(transport=transport)
@@ -47,6 +50,7 @@ def _rpc(
         retry=retry,
         api_key=api_key,
         api_key_hosts=api_key_hosts,
+        max_concurrency=max_concurrency,
     )
 
 
@@ -236,6 +240,120 @@ async def test_key_and_urls_stay_out_of_errors_and_logs(caplog: pytest.LogCaptur
     assert "mainnet-beta" not in blob
     assert "x-api-key" not in blob.lower()
     assert excinfo.value.__cause__ is None
+
+
+def _ok(result: object = "ok") -> dict[str, object]:
+    return {"jsonrpc": "2.0", "id": 1, "result": result}
+
+
+async def test_jsonrpc_rate_limit_code_retries_then_succeeds() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32429, "message": "rate"}},
+            )
+        return httpx.Response(200, json=_ok("after-limit"))
+
+    rpc = _rpc(handler)
+    assert await rpc.call("getSlot", []) == "after-limit"
+    assert calls == 3
+
+
+async def test_request_budget_rejects_the_call_past_the_cap() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_ok(1))
+
+    rpc = _rpc(handler)
+    with rpc.request_budget(2):
+        assert await rpc.call("getSlot", []) == 1
+        assert await rpc.call("getSlot", []) == 1
+        with pytest.raises(RpcError, match="budget exhausted"):
+            await rpc.call("getSlot", [])
+
+
+async def test_concurrency_limit_bounds_in_flight_posts() -> None:
+    current = 0
+    peak = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal current, peak
+        current += 1
+        peak = max(peak, current)
+        await asyncio.sleep(0.02)
+        current -= 1
+        return httpx.Response(200, json=_ok(1))
+
+    rpc = _rpc(
+        handler,
+        retry=RetryPolicy(attempts=1, base_s=0.0, max_s=0.0),
+        max_concurrency=2,
+    )
+    await asyncio.gather(*[rpc.call("getSlot", []) for _ in range(6)])
+    assert peak == 2
+
+
+def _mint_account() -> dict[str, object]:
+    return {
+        "value": {
+            "data": {
+                "parsed": {
+                    "info": {
+                        "mintAuthority": None,
+                        "freezeAuthority": None,
+                        "decimals": 6,
+                        "supply": "1",
+                        "isInitialized": True,
+                    }
+                }
+            }
+        }
+    }
+
+
+async def test_429_then_success_is_not_a_blind_check() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return httpx.Response(429, json={"error": "slow down"})
+        return httpx.Response(200, json=_ok(_mint_account()))
+
+    rpc = _rpc(handler)
+    out = await run_score_report(
+        ScoreReportIn(
+            mint="So11111111111111111111111111111111111111112",
+            curve_account="8" * 44,
+            checks=["mint_authority"],
+        ),
+        rpc,
+    )
+    row = next(item for item in out["checks"] if item["id"] == "mint_authority")
+    assert row["status"] == "pass"
+    assert calls == 3
+
+
+async def test_exhausted_429_blinds_the_check() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": "slow down"})
+
+    rpc = _rpc(handler)
+    out = await run_score_report(
+        ScoreReportIn(
+            mint="So11111111111111111111111111111111111111112",
+            curve_account="8" * 44,
+            checks=["mint_authority"],
+        ),
+        rpc,
+    )
+    row = next(item for item in out["checks"] if item["id"] == "mint_authority")
+    assert row["status"] == "blind"
 
 
 def test_seeded_wait_uses_policy_bounds() -> None:
