@@ -20,6 +20,7 @@ from pumpgrok.tools.onchain.deployer_history import (
 from pumpgrok.tools.onchain.pumpswap_pda import PUMP_PROGRAM, _encode, pubkey_bytes
 from pumpgrok.tools.onchain.rpc import RpcClient
 from pumpgrok.tools.safety.checks.readers import check_deployer_history
+from pumpgrok.tools.safety.score_report import _worst_history
 
 CREATOR = _encode(bytes([7]) + bytes(31))
 OTHER = _encode(bytes([8]) + bytes(31))
@@ -249,6 +250,51 @@ async def test_signature_page_error_is_rpc_error_not_a_raise() -> None:
     assert "rpc_error=" in row.reason
 
 
+def test_three_launches_with_rpc_error_is_blind_and_a_proven_rug_still_fails() -> None:
+    blind = check_deployer_history(
+        {
+            "tokens_seen": 3,
+            "rugs": 0,
+            "fail_window_launches": 0,
+            "rpc_errors": 1,
+            "unparsed_creates": 0,
+        }
+    )
+    assert blind.status == "blind"
+    assert "rpc_error=1" in blind.reason
+    failed = check_deployer_history(
+        {
+            "tokens_seen": 3,
+            "rugs": 1,
+            "fail_window_launches": 0,
+            "rpc_errors": 4,
+            "truncated": True,
+        }
+    )
+    assert failed.status == "fail"
+
+
+def test_differing_tax_exempt_keeps_the_worst_status() -> None:
+    curve = {"tokens_seen": 1, "rugs": 0, "fail_window_launches": 0, "mints": ["curve-mint"]}
+    exempt = {
+        "tokens_seen": 4,
+        "rugs": 0,
+        "fail_window_launches": 0,
+        "truncated": True,
+        "rpc_errors": 2,
+        "mints": ["other-mint"],
+    }
+    merged = _worst_history([curve, exempt])
+    assert check_deployer_history(merged).status == "blind"
+    proven = {"tokens_seen": 1, "rugs": 1, "fail_window_launches": 0, "rpc_errors": 3}
+    assert check_deployer_history(_worst_history([proven, exempt])).status == "fail"
+
+
+def test_warn_requires_a_complete_scan() -> None:
+    row = check_deployer_history({"tokens_seen": 3, "rugs": 0, "fail_window_launches": 0})
+    assert row.status == "warn"
+
+
 async def test_warn_and_fail_win_over_truncation() -> None:
     warned = check_deployer_history(
         {
@@ -260,7 +306,7 @@ async def test_warn_and_fail_win_over_truncation() -> None:
             "unparsed_creates": 2,
         }
     )
-    assert warned.status == "warn"
+    assert warned.status == "blind"
     assert "rpc_error=4" in warned.reason
     assert "unparsed=2" in warned.reason
     failed = check_deployer_history(

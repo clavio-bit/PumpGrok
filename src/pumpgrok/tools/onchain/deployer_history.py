@@ -382,12 +382,19 @@ async def _one_page(rpc: RpcClient, creator: str, before: str | None) -> list[ob
     options: dict[str, object] = {"limit": _PAGE_LIMIT, "commitment": _COMMITMENT}
     if before is not None:
         options["before"] = before
-    try:
-        sigs = await rpc.call("getSignaturesForAddress", [creator, options], retry_rpc_errors=True)
-    except RpcError as exc:
-        raise DataStale(f"onchain.deployer_history upstream failed creator={creator}") from exc
-    if not isinstance(sigs, list):
-        raise DataStale(f"onchain.deployer_history malformed creator={creator}")
+    error: BaseException | None = None
+    sigs: object = None
+    for _attempt in range(2):
+        try:
+            sigs = await rpc.call(
+                "getSignaturesForAddress", [creator, options], retry_rpc_errors=True
+            )
+            error = None
+            break
+        except (RpcError, DataStale) as exc:
+            error = exc
+    if error is not None or not isinstance(sigs, list):
+        raise DataStale(f"onchain.deployer_history upstream failed creator={creator}") from error
     return sigs
 
 
@@ -504,23 +511,26 @@ async def _confirm_tx(
 
 
 async def _load_tx(rpc: RpcClient, signature: str) -> tuple[Any, bool]:
-    """The transaction, and whether the RPC call itself failed."""
-    try:
-        result = await rpc.call(
-            "getTransaction",
-            [
-                signature,
-                {
-                    "encoding": "jsonParsed",
-                    "maxSupportedTransactionVersion": _TX_VERSION,
-                    "commitment": _COMMITMENT,
-                },
-            ],
-            retry_rpc_errors=True,
-        )
-    except RpcError:
-        return None, True
-    return result, False
+    """The transaction, and whether the RPC call itself failed.
+
+    Each ``call`` already retries. This loops once more so a DataStale or a
+    transient error does not drop the signature on the first failure. The
+    RPC client caches a successful ``getTransaction`` for the rest of the report.
+    """
+    params = [
+        signature,
+        {
+            "encoding": "jsonParsed",
+            "maxSupportedTransactionVersion": _TX_VERSION,
+            "commitment": _COMMITMENT,
+        },
+    ]
+    for _attempt in range(2):
+        try:
+            return await rpc.call("getTransaction", params, retry_rpc_errors=True), False
+        except (RpcError, DataStale):
+            continue
+    return None, True
 
 
 def _block_time(entry: dict[str, Any]) -> int | None:

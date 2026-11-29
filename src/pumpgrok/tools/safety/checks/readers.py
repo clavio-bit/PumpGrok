@@ -19,14 +19,37 @@ _BURN_OWNERS = frozenset(
     }
 )
 _LP_WEIGHT = Decimal("0.15")
-# Token-2022 extensions that can seize, freeze, or block a transfer.
+# Token-2022 extensions that can seize, freeze, pause, or block a transfer.
 _DANGEROUS_EXTENSIONS = frozenset(
     {
         "permanentDelegate",
         "transferHook",
+        "transferHookAccount",
         "nonTransferable",
+        "nonTransferableAccount",
         "defaultAccountState",
         "mintCloseAuthority",
+        "pausable",
+        "pausableAccount",
+    }
+)
+# Everything else that this decoder names is benign. An unnamed or unknown
+# type is not skipped: the check is BLIND.
+_BENIGN_EXTENSIONS = frozenset(
+    {
+        "metadataPointer",
+        "tokenMetadata",
+        "immutableOwner",
+        "memoTransfer",
+        "cpiGuard",
+        "interestBearingConfig",
+        "scaledUiAmount",
+        "groupPointer",
+        "tokenGroup",
+        "groupMemberPointer",
+        "tokenGroupMember",
+        "transferFeeConfig",
+        "transferFeeAmount",
     }
 )
 
@@ -342,12 +365,14 @@ def _incomplete(dep: dict[str, Any]) -> bool:
 def check_deployer_history(
     dep: dict[str, Any], thresholds: SafetyThresholds | None = None
 ) -> CheckResult:
-    """Fail abusive launch patterns; warn at the serial-launcher count; else pass.
+    """Fail a proven abusive pattern. WARN only when the scan is complete.
 
     ``tokens_seen`` is confirmed pump.fun creates, not signatures. A missing
-    count is BLIND. A FAIL (daily burst or a prior rug) and a WARN (the
-    serial-launcher count) stay decided when the scan is truncated. Below
-    those counts, a truncated, unparsed, or RPC-incomplete scan is BLIND.
+    count is BLIND. A FAIL (10 launches in the fail window, or 1 confirmed
+    prior rug) stays a FAIL when the scan is otherwise incomplete. Any
+    ``rpc_error``, unparsed create, truncated window, or unknown rug status
+    is BLIND when a FAIL has not been proven. WARN at 3 launches requires a
+    complete scan.
     """
     active = thresholds if thresholds is not None else SafetyThresholds()
     seen = _count(dep, "tokens_seen")
@@ -368,28 +393,22 @@ def check_deployer_history(
             threshold="no abusive launch pattern",
             reason=abusive,
         )
-    if seen >= active.deployer_warn_launches:
-        return _deployer_row(
-            "warn",
-            value=float(seen),
-            threshold=active.deployer_warn_launches,
-            reason=_warn_reason(seen, dep),
-        )
-    if dep.get("subject_unreadable"):
-        return _deployer_row(
-            "blind",
-            value=float(seen),
-            threshold=active.deployer_warn_launches,
-            reason=(
-                f"at least {seen} launches; audited mint create was not counted for its creator"
-            ),
-        )
+    # Unknown rug status, a truncated window, or any rpc/unparsed residue is
+    # BLIND unless a FAIL threshold was already proven above. WARN needs a
+    # complete scan.
     if _incomplete(dep):
         return _deployer_row(
             "blind",
             value=float(seen),
             threshold=active.deployer_warn_launches,
             reason=_blind_gap(seen, dep),
+        )
+    if seen >= active.deployer_warn_launches:
+        return _deployer_row(
+            "warn",
+            value=float(seen),
+            threshold=active.deployer_warn_launches,
+            reason=_warn_reason(seen, dep),
         )
     return _deployer_row(
         "pass",
@@ -417,14 +436,19 @@ def _extension_name(item: object) -> str | None:
         return name if isinstance(name, str) and name else None
     if not isinstance(item, str) or not item:
         return None
-    for dangerous in _DANGEROUS_EXTENSIONS:
-        if dangerous in item:
-            return dangerous
+    for known in _DANGEROUS_EXTENSIONS | _BENIGN_EXTENSIONS:
+        if item == known or item.startswith(f"{known} "):
+            return known
+    if item.startswith("unknown_"):
+        return item
     return item
 
 
 def check_token2022_extensions(meta: dict[str, Any]) -> CheckResult:
-    """Fail dangerous Token-2022 extensions. A missing list is BLIND, not empty."""
+    """Fail known-dangerous extensions. Unknown or malformed data is BLIND.
+
+    A benign allow-list passes. A missing list is BLIND, not an empty pass.
+    """
     if "extensions" not in meta or not isinstance(meta.get("extensions"), list):
         return CheckResult(
             id="token2022_extensions",
@@ -434,7 +458,20 @@ def check_token2022_extensions(meta: dict[str, Any]) -> CheckResult:
             weight=Decimal("0.05"),
             reason="token-2022 extension list was not read",
         )
-    names = [name for item in meta["extensions"] if (name := _extension_name(item))]
+    items = meta["extensions"]
+    names: list[str] = []
+    for item in items:
+        name = _extension_name(item)
+        if name is None:
+            return CheckResult(
+                id="token2022_extensions",
+                status="blind",
+                value=None,
+                threshold="no dangerous extension",
+                weight=Decimal("0.05"),
+                reason="malformed token-2022 extension item",
+            )
+        names.append(name)
     dangerous = [name for name in names if name in _DANGEROUS_EXTENSIONS]
     if dangerous:
         listed = ", ".join(dangerous)
@@ -446,17 +483,26 @@ def check_token2022_extensions(meta: dict[str, Any]) -> CheckResult:
             weight=Decimal("0.05"),
             reason=f"dangerous token-2022 extensions: {listed}",
         )
+    unknown = [name for name in names if name not in _BENIGN_EXTENSIONS]
+    if unknown:
+        listed = ", ".join(unknown)
+        return CheckResult(
+            id="token2022_extensions",
+            status="blind",
+            value=None,
+            threshold="no dangerous extension",
+            weight=Decimal("0.05"),
+            reason=f"unknown token-2022 extension types: {listed}",
+        )
     count = len(names)
     return CheckResult(
         id="token2022_extensions",
-        status="warn" if count else "pass",
+        status="pass",
         value=float(count),
         threshold="none",
         weight=Decimal("0.05"),
         reason=(
-            f"{count} token-2022 extensions present; review transfer hooks"
-            if count
-            else "no token-2022 extensions"
+            f"{count} known-benign token-2022 extensions" if count else "no token-2022 extensions"
         ),
     )
 

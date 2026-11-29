@@ -62,7 +62,7 @@ def _curve_b64() -> str:
 def _handler(*, freeze_live: bool, supply: str, holders_ok: bool):  # noqa: C901
     curve = _curve_b64()
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: C901
         body = json.loads(request.content.decode("utf-8"))
         method, params = body["method"], body["params"]
         if method == "getAccountInfo":
@@ -70,7 +70,9 @@ def _handler(*, freeze_live: bool, supply: str, holders_ok: bool):  # noqa: C901
                 result = {
                     "context": {"slot": 11},
                     "value": {
+                        "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
                         "data": {
+                            "program": "spl-token",
                             "parsed": {
                                 "info": {
                                     "mintAuthority": None,
@@ -80,8 +82,8 @@ def _handler(*, freeze_live: bool, supply: str, holders_ok: bool):  # noqa: C901
                                     "isInitialized": True,
                                     "extensions": [],
                                 }
-                            }
-                        }
+                            },
+                        },
                     },
                 }
             else:
@@ -119,6 +121,9 @@ def _handler(*, freeze_live: bool, supply: str, holders_ok: bool):  # noqa: C901
                 "meta": {"err": None, "logMessages": []},
                 "transaction": {"message": {"accountKeys": [], "instructions": []}},
             }
+        elif method == "getMultipleAccounts":
+            addresses = params[0] if isinstance(params[0], list) else []
+            result = {"value": [{"data": {"parsed": {"info": {}}}} for _address in addresses]}
         elif method == "getBlock":
             return httpx.Response(
                 200, json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "block"}}
@@ -426,7 +431,8 @@ async def test_advisory_fail_does_not_force_kill(monkeypatch: pytest.MonkeyPatch
     statuses = {c.id: c.status for c in out.checks}
     assert statuses["bundler_cluster"] == "fail"
     assert out.score == 75
-    assert out.verdict_recommendation == "CLEAR"
+    assert out.failed_required_checks == []
+    assert out.verdict_recommendation == "CONDITIONAL"
     assert out.failed_required_checks == []
     assert out.hard_veto is False
 

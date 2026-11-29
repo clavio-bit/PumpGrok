@@ -82,7 +82,7 @@ def _rpc(handler: httpx.MockTransport | object) -> RpcClient:
     return RpcClient(["https://rpc.invalid"], client, FixtureClock(start=START), random.Random(1))
 
 
-def _handler(
+def _handler(  # noqa: C901
     *,
     mint: str,
     curve_data: str | None,
@@ -104,6 +104,16 @@ def _handler(
             return _ok({"value": holders})
         if method == "getTokenSupply":
             return _ok({"context": {"slot": 9}, "value": {"amount": SUPPLY, "decimals": 0}})
+        if method == "getMultipleAccounts":
+            addresses = params[0] if isinstance(params[0], list) else []
+            values = []
+            for address in addresses:
+                owner = owners.get(str(address))
+                if owner is None:
+                    values.append(None)
+                else:
+                    values.append({"data": {"parsed": {"info": {"owner": owner}}}})
+            return _ok({"value": values})
         if method == "getAccountInfo":
             return _account(
                 params,

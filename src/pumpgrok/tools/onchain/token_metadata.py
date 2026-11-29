@@ -59,6 +59,14 @@ TOKEN_METADATA_SPEC = ToolSpec(
 )
 
 
+def _extension_label(item: object) -> str:
+    if isinstance(item, dict):
+        name = item.get("extension")
+        if isinstance(name, str) and name:
+            return name
+    return str(item)
+
+
 async def run_token_metadata(inp: TokenMetadataIn, rpc: RpcClient) -> dict[str, Any]:
     """Wrap the ported mint check and return a validated typed payload."""
     result = await check_mint(inp.mint, rpc)
@@ -68,7 +76,7 @@ async def run_token_metadata(inp: TokenMetadataIn, rpc: RpcClient) -> dict[str, 
         decimals = int(result["decimals"])
         supply = str(result["supply"])
         initialized = bool(result["isInitialized"])
-        extensions = [str(e) for e in (result.get("extensions") or [])]
+        extensions = [_extension_label(e) for e in (result.get("extensions") or [])]
     except (KeyError, ValueError, TypeError) as exc:
         raise DataStale(f"onchain.token_metadata malformed mint={inp.mint}") from exc
     out = {

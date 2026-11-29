@@ -27,7 +27,8 @@ def _mint_from_base64(mint: str, value: dict[str, Any]) -> dict[str, Any] | None
         return None
     try:
         raw = base64.b64decode(data[0], validate=True)
-        parsed = parse_token2022_mint(raw)
+        owner = value.get("owner") if isinstance(value.get("owner"), str) else None
+        parsed = parse_token2022_mint(raw, owner=owner)
     except (ValueError, TlvDecodeError):
         return None
     return {

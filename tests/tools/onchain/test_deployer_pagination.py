@@ -241,12 +241,13 @@ def test_missing_count_is_blind() -> None:
     assert check_deployer_history({"rugs": 0, "fail_window_launches": 0}).status == "blind"
 
 
-def test_truncated_above_the_warn_count_stays_a_warning() -> None:
+def test_truncated_above_the_warn_count_is_blind() -> None:
     row = check_deployer_history(
         {"tokens_seen": 4, "rugs": 0, "fail_window_launches": 0, "truncated": True}
     )
-    assert row.status == "warn"
+    assert row.status == "blind"
     assert "at least 4" in row.reason
+    assert "truncated" in row.reason
 
 
 def test_undetermined_without_an_abusive_count_is_blind() -> None:

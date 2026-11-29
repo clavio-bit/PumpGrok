@@ -18,6 +18,7 @@ Nothing raised or logged here carries an endpoint URL, a header value, or
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 from collections.abc import Iterator, Sequence
@@ -37,7 +38,7 @@ from tenacity import (
 
 from pumpgrok.core.errors import DataStale
 from pumpgrok.core.tool import RetryPolicy
-from pumpgrok.replay.clock import Clock
+from pumpgrok.replay.clock import Clock, WallClock
 from pumpgrok.replay.rng import make_rng
 
 
@@ -104,13 +105,20 @@ _TERMINAL_RPC_CODES = frozenset({-32005, -32600, -32601, -32602})
 
 
 class _CallBudget:
-    """Logical ``call`` cap for one report. Retries do not increment ``used``."""
+    """Logical ``call`` cap for one report. Retries do not increment ``used``.
 
-    __slots__ = ("limit", "used")
+    Successful ``getAccountInfo`` and ``getTransaction`` results are reused
+    for the rest of the report so later checks do not repeat the same read.
+    ``http_posts`` counts posts that left this process, not cache hits.
+    """
+
+    __slots__ = ("cache", "http_posts", "limit", "used")
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.used = 0
+        self.http_posts = 0
+        self.cache: dict[str, Any] = {}
 
 
 _CALL_BUDGET: ContextVar[_CallBudget | None] = ContextVar("pumpgrok_rpc_call_budget", default=None)
@@ -120,6 +128,19 @@ DEFAULT_MAX_CONCURRENCY = 4
 # Helius returns these on HTTP 200 when the key is rate-limited. -32005 stays
 # a failover (node unhealthy), matching the existing client contract.
 _RATE_LIMIT_CODES = frozenset({429, -32429})
+# Repeated verbatim inside one score. Signatures pages are not cached: the
+# cursor changes, and a stale page would hide a new launch.
+_CACHEABLE_METHODS = frozenset(
+    {
+        "getAccountInfo",
+        "getTransaction",
+        "getTokenSupply",
+        "getTokenLargestAccounts",
+        "getEpochInfo",
+    }
+)
+# Wall-clock pacing only. FixtureClock.sleep waits for the replay runner.
+_MIN_POST_INTERVAL_S = 0.05
 
 
 def _error_code(data: dict[str, Any]) -> int | None:
@@ -209,6 +230,8 @@ class RpcClient:
             )
         self._retry = retry
         self._concurrency = asyncio.Semaphore(max(1, max_concurrency))
+        self._last_post = 0.0
+        self.http_posts = 0
 
     @contextmanager
     def request_budget(self, limit: int) -> Iterator[None]:
@@ -220,6 +243,31 @@ class RpcClient:
             yield
         finally:
             _CALL_BUDGET.reset(token)
+
+    def report_http_posts(self) -> int:
+        """Posts made inside the current ``request_budget``, excluding cache hits."""
+        budget = _CALL_BUDGET.get()
+        if budget is None:
+            return self.http_posts
+        return budget.http_posts
+
+    def _cache_key(self, method: str, params: list[Any]) -> str | None:
+        if method not in _CACHEABLE_METHODS:
+            return None
+        try:
+            return method + "\n" + json.dumps(params, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            return None
+
+    async def _pace(self) -> None:
+        """Space live posts. Replay clocks are not delayed."""
+        if not isinstance(self._clock, WallClock):
+            return
+        now = self._clock.monotonic()
+        wait = _MIN_POST_INTERVAL_S - (now - self._last_post)
+        if wait > 0:
+            await self._clock.sleep(wait)
+        self._last_post = self._clock.monotonic()
 
     def _take_budget(self, method: str) -> None:
         budget = _CALL_BUDGET.get()
@@ -253,6 +301,7 @@ class RpcClient:
         return {"x-api-key": self._api_key.get_secret_value()}
 
     async def _post_once(self, endpoint: str, method: str, params: list[Any], index: int) -> Any:
+        await self._pace()
         async with self._concurrency:
             resp = await self._client.post(
                 endpoint,
@@ -260,6 +309,10 @@ class RpcClient:
                 headers=self._headers(endpoint, index),
                 timeout=self._timeout_seconds,
             )
+        self.http_posts += 1
+        budget = _CALL_BUDGET.get()
+        if budget is not None:
+            budget.http_posts += 1
         resp.raise_for_status()
         try:
             data = resp.json()
@@ -276,7 +329,9 @@ class RpcClient:
             return data.get("result")
         return data
 
-    async def call(self, method: str, params: list[Any], *, retry_rpc_errors: bool = False) -> Any:
+    async def call(  # noqa: C901
+        self, method: str, params: list[Any], *, retry_rpc_errors: bool = False
+    ) -> Any:
         """POST ``method`` to each endpoint in order; first success wins.
 
         Timeouts, HTTP 5xx, HTTP 429, and JSON-RPC rate-limit codes retry per
@@ -289,10 +344,16 @@ class RpcClient:
         ``-32600``, ``-32601`` and ``-32602`` still fail over without a retry.
         A malformed body fails over and becomes
         :class:`DataStale` when every endpoint is malformed.
-        ``request_budget`` caps logical calls for one report. In-flight posts
-        are capped by ``max_concurrency``. Failures raise :class:`RpcError`
-        with no URL, header, or exception text.
+        ``request_budget`` caps logical calls for one report. A cached
+        ``getAccountInfo`` or ``getTransaction`` does not spend the budget
+        and does not post again. In-flight posts are capped by
+        ``max_concurrency``. Failures raise :class:`RpcError` with no URL,
+        header, or exception text.
         """
+        budget = _CALL_BUDGET.get()
+        key = self._cache_key(method, params)
+        if key is not None and budget is not None and key in budget.cache:
+            return budget.cache[key]
         self._take_budget(method)
         bad_bodies = 0
         for index, endpoint in enumerate(self._endpoints):
@@ -306,7 +367,10 @@ class RpcClient:
                 ):
                     with attempt:
                         try:
-                            return await self._post_once(endpoint, method, params, index)
+                            result = await self._post_once(endpoint, method, params, index)
+                            if key is not None and budget is not None:
+                                budget.cache[key] = result
+                            return result
                         except _TerminalRpc as exc:
                             raise _Failover from exc
                         except RpcError as exc:
