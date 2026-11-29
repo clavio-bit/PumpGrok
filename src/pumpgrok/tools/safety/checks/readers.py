@@ -318,14 +318,36 @@ def _abusive_reason(rugs: int, short: int, active: SafetyThresholds) -> str | No
     return None
 
 
+def _gap_bits(dep: dict[str, Any]) -> list[str]:
+    bits: list[str] = []
+    if dep.get("truncated"):
+        bits.append("truncated")
+    rpc_errors = dep.get("rpc_errors")
+    if isinstance(rpc_errors, int) and not isinstance(rpc_errors, bool) and rpc_errors > 0:
+        bits.append(f"rpc_error={rpc_errors}")
+    unparsed = dep.get("unparsed_creates")
+    if isinstance(unparsed, int) and not isinstance(unparsed, bool) and unparsed > 0:
+        bits.append(f"unparsed={unparsed}")
+    if dep.get("subject_unreadable"):
+        bits.append("audited mint create was not counted for its creator")
+    if dep.get("undetermined") and not bits:
+        bits.append("launch or rug status could not be determined")
+    return bits
+
+
+def _incomplete(dep: dict[str, Any]) -> bool:
+    return bool(_gap_bits(dep))
+
+
 def check_deployer_history(
     dep: dict[str, Any], thresholds: SafetyThresholds | None = None
 ) -> CheckResult:
     """Fail abusive launch patterns; warn at the serial-launcher count; else pass.
 
     ``tokens_seen`` is confirmed pump.fun creates, not signatures. A missing
-    count, a truncated scan that has not reached the warn threshold, or a rug
-    status that could not be read is BLIND.
+    count is BLIND. A FAIL (daily burst or a prior rug) and a WARN (the
+    serial-launcher count) stay decided when the scan is truncated. Below
+    those counts, a truncated, unparsed, or RPC-incomplete scan is BLIND.
     """
     active = thresholds if thresholds is not None else SafetyThresholds()
     seen = _count(dep, "tokens_seen")
@@ -346,21 +368,28 @@ def check_deployer_history(
             threshold="no abusive launch pattern",
             reason=abusive,
         )
-    if dep.get("undetermined"):
-        return _deployer_row(
-            "blind",
-            value=float(seen),
-            threshold=active.deployer_warn_launches,
-            reason=f"at least {seen} launches; launch or rug status could not be determined",
-        )
-    if dep.get("truncated"):
-        return _truncated_deployer(seen, active)
     if seen >= active.deployer_warn_launches:
         return _deployer_row(
             "warn",
             value=float(seen),
             threshold=active.deployer_warn_launches,
-            reason=f"creator has {seen} launches in the slot window; serial-launcher caution",
+            reason=_warn_reason(seen, dep),
+        )
+    if dep.get("subject_unreadable"):
+        return _deployer_row(
+            "blind",
+            value=float(seen),
+            threshold=active.deployer_warn_launches,
+            reason=(
+                f"at least {seen} launches; audited mint create was not counted for its creator"
+            ),
+        )
+    if _incomplete(dep):
+        return _deployer_row(
+            "blind",
+            value=float(seen),
+            threshold=active.deployer_warn_launches,
+            reason=_blind_gap(seen, dep),
         )
     return _deployer_row(
         "pass",
@@ -370,25 +399,16 @@ def check_deployer_history(
     )
 
 
-def _truncated_deployer(seen: int, active: SafetyThresholds) -> CheckResult:
-    if seen >= active.deployer_warn_launches:
-        return _deployer_row(
-            "warn",
-            value=float(seen),
-            threshold=active.deployer_warn_launches,
-            reason=(
-                f"at least {seen} launches in the slot window; "
-                "scan budget exhausted before the window ended"
-            ),
-        )
-    return _deployer_row(
-        "blind",
-        value=float(seen),
-        threshold=active.deployer_warn_launches,
-        reason=(
-            f"at least {seen} launches; scan truncated before the warn threshold could be decided"
-        ),
-    )
+def _warn_reason(seen: int, dep: dict[str, Any]) -> str:
+    if not _incomplete(dep):
+        return f"creator has {seen} launches in the slot window; serial-launcher caution"
+    detail = ", ".join(_gap_bits(dep))
+    return f"at least {seen} launches in the slot window; {detail}"
+
+
+def _blind_gap(seen: int, dep: dict[str, Any]) -> str:
+    detail = ", ".join(_gap_bits(dep)) or "scan incomplete"
+    return f"at least {seen} launches; {detail}"
 
 
 def _extension_name(item: object) -> str | None:

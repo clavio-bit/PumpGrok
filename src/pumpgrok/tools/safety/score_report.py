@@ -41,6 +41,7 @@ from pumpgrok.core.tool import RetryPolicy, Tool, ToolInput, ToolOutput, ToolSpe
 from pumpgrok.tools._common import SOLANA_RPC_SOURCE, MintStr, meta_now, utcnow
 from pumpgrok.tools.market.liquidity import LiquidityIn, run_liquidity
 from pumpgrok.tools.onchain.authorities_tool import AuthoritiesIn, run_authorities
+from pumpgrok.tools.onchain.bundler import run_bundler_check
 from pumpgrok.tools.onchain.curve_layout import CurveDecodeError, decode_curve_account_base64
 from pumpgrok.tools.onchain.deployer_history import DeployerHistoryIn, run_deployer_history
 from pumpgrok.tools.onchain.holder_exclusions import run_concentration
@@ -176,11 +177,14 @@ _LOWER_IS_STRICTER: frozenset[str] = frozenset(
         "deployer_fail_launches",
         "deployer_fail_window_days",
         "deployer_fail_rugs",
+        "bundler_warn_supply_pct",
+        "bundler_fail_supply_pct",
     }
 )
 
-# Logical RPC calls for one score, including a bounded deployer scan.
-REPORT_REQUEST_BUDGET = 96
+# Logical RPC calls for one score. The deployer scan and the bundler window
+# are both capped; retries do not consume this budget.
+REPORT_REQUEST_BUDGET = 320
 
 
 def _stricter(key: str, configured: float, requested: float) -> float:
@@ -266,6 +270,10 @@ async def _creator_from_curve(rpc: RpcClient, curve_account: str) -> str | None:
         state = decode_curve_account_base64(value.get("data"))
     except CurveDecodeError:
         return None
+    if state.tax_exempt_creator not in ("", "11111111111111111111111111111111"):
+        exempt = _usable_creator(state.tax_exempt_creator)
+        if exempt is not None:
+            return exempt
     return _usable_creator(state.creator)
 
 
@@ -276,12 +284,12 @@ async def _resolve_creator(
     supplied = _usable_creator(inp.creator)
     if supplied is not None:
         return supplied
-    on_lp = _creator_on(lp, "creator", "coin_creator")
-    if on_lp is not None:
-        return on_lp
     on_curve = await _creator_from_curve(rpc, inp.curve_account)
     if on_curve is not None:
         return on_curve
+    on_lp = _creator_on(lp, "creator", "coin_creator")
+    if on_lp is not None:
+        return on_lp
     try:
         lookup = await lookup_pumpswap_pool(rpc, inp.mint)
     except DataStale:
@@ -329,7 +337,7 @@ async def _read_all(
     dep = (
         await _fetch(
             run_deployer_history(
-                DeployerHistoryIn(creator=creator),
+                DeployerHistoryIn(creator=creator, subject_mint=inp.mint),
                 rpc,
                 fail_launches=int(thresholds.deployer_fail_launches),
                 fail_window_days=int(thresholds.deployer_fail_window_days),
@@ -496,9 +504,11 @@ def _insert_by_checklist(rows: list[CheckResult], row: CheckResult) -> None:
 
 
 def _advisory_rows(wanted: set[str], evidence: list[Evidence], clock: Clock) -> list[CheckResult]:
-    """Advisory checks are blind by construction in Phase 3 and carry no weight."""
+    """Advisory checks with no reader. Bundler has its own RPC reader."""
     rows: list[CheckResult] = []
     for check_id in CHECK_IDS:
+        if check_id == "bundler_cluster":
+            continue
         if check_id in ADVISORY_IDS and check_id in wanted:
             rows.append(
                 CheckResult(
@@ -640,6 +650,45 @@ async def _intended_lamports(inp: ScoreReportIn, honeypot: HoneypotProbe | None)
     return resolved
 
 
+async def _append_bundler(
+    inp: ScoreReportIn,
+    wanted: set[str],
+    rows: list[CheckResult],
+    evidence: list[Evidence],
+    *,
+    rpc: RpcClient,
+    thresholds: SafetyThresholds,
+) -> None:
+    """Score early-buyer clusters. A failed read is BLIND and stays advisory."""
+    if "bundler_cluster" not in wanted:
+        return
+    try:
+        row = await run_bundler_check(
+            mint=inp.mint,
+            curve_account=inp.curve_account,
+            rpc=rpc,
+            thresholds=thresholds,
+        )
+    except (DataStale, RpcError):
+        row = CheckResult(
+            id="bundler_cluster",
+            status="blind",
+            value=None,
+            threshold=None,
+            weight=Decimal(0),
+            reason="bundler window unreadable",
+        )
+    rows.append(row)
+    evidence.append(
+        Evidence(
+            check="bundler_cluster",
+            source=SOLANA_RPC_SOURCE,
+            slot=None,
+            fetched_at=utcnow(rpc.clock),
+        )
+    )
+
+
 async def _append_honeypot(
     inp: ScoreReportIn,
     runnable: list[CheckId],
@@ -699,6 +748,7 @@ async def run_score_report(
             clock=rpc.clock,
             intended_lamports=intended,
         )
+        await _append_bundler(inp, wanted, rows, evidence, rpc=rpc, thresholds=active)
     rows.extend(_advisory_rows(wanted, evidence, rpc.clock))
 
     score = _score(rows)

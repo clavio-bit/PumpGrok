@@ -90,6 +90,19 @@ class _RateLimited(Exception):
     """JSON-RPC rate-limit code. Retried like HTTP 429. Carries no URL or body."""
 
 
+class _RetriableRpc(Exception):
+    """JSON-RPC error the caller asked to retry. Carries no URL or body."""
+
+
+class _TerminalRpc(RpcError):
+    """JSON-RPC error that fails over. Not a transient read."""
+
+
+# -32005 is node-unhealthy (existing failover contract). -32600/-32601/-32602
+# are request or method errors; repeating them does not succeed.
+_TERMINAL_RPC_CODES = frozenset({-32005, -32600, -32601, -32602})
+
+
 class _CallBudget:
     """Logical ``call`` cap for one report. Retries do not increment ``used``."""
 
@@ -124,8 +137,9 @@ def _retriable_rpc_error(exc: BaseException) -> bool:
 
     4xx (including unknown-method -32601 surfaced as HTTP) and connection
     errors fail over to the next endpoint immediately, without retry delay.
+    ``call(..., retry_rpc_errors=True)`` also retries a JSON-RPC error body.
     """
-    if isinstance(exc, _RateLimited | httpx.TimeoutException):
+    if isinstance(exc, _RateLimited | _RetriableRpc | httpx.TimeoutException):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
@@ -252,22 +266,29 @@ class RpcClient:
         except ValueError as exc:
             raise _BadBody(f"rpc bad body method={method}") from exc
         if isinstance(data, dict) and "error" in data:
-            if _error_code(data) in _RATE_LIMIT_CODES:
+            code = _error_code(data)
+            if code in _RATE_LIMIT_CODES:
                 raise _RateLimited
+            if code in _TERMINAL_RPC_CODES:
+                raise _TerminalRpc(f"rpc error for method={method}")
             raise RpcError(f"rpc error for method={method}")
         if isinstance(data, dict):
             return data.get("result")
         return data
 
-    async def call(self, method: str, params: list[Any]) -> Any:
+    async def call(self, method: str, params: list[Any], *, retry_rpc_errors: bool = False) -> Any:
         """POST ``method`` to each endpoint in order; first success wins.
 
         Timeouts, HTTP 5xx, HTTP 429, and JSON-RPC rate-limit codes retry per
         endpoint (default 3 attempts, exponential backoff with seeded jitter).
         Other 4xx and connection errors fail over immediately. A check sees a
         failure only after those retries are exhausted. An RPC-level ``error``
-        that is not a rate limit fails over immediately; a malformed body fails
-        over and becomes :class:`DataStale` when every endpoint is malformed.
+        that is not a rate limit fails over immediately, unless
+        ``retry_rpc_errors`` is set, in which case that error uses the same
+        bounded backoff. Node-unhealthy ``-32005`` and request errors
+        ``-32600``, ``-32601`` and ``-32602`` still fail over without a retry.
+        A malformed body fails over and becomes
+        :class:`DataStale` when every endpoint is malformed.
         ``request_budget`` caps logical calls for one report. In-flight posts
         are capped by ``max_concurrency``. Failures raise :class:`RpcError`
         with no URL, header, or exception text.
@@ -286,14 +307,18 @@ class RpcClient:
                     with attempt:
                         try:
                             return await self._post_once(endpoint, method, params, index)
+                        except _TerminalRpc as exc:
+                            raise _Failover from exc
                         except RpcError as exc:
+                            if retry_rpc_errors:
+                                raise _RetriableRpc from exc
                             raise _Failover from exc
             except _Failover:
                 continue
             except _BadBody:
                 bad_bodies += 1
                 continue
-            except (_RateLimited, httpx.HTTPError, RetryError):
+            except (_RateLimited, _RetriableRpc, httpx.HTTPError, RetryError):
                 continue
         if bad_bodies == len(self._endpoints):
             raise DataStale(f"rpc bad body method={method} endpoints={len(self._endpoints)}")

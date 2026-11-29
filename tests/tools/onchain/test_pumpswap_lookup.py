@@ -178,6 +178,22 @@ async def test_legacy_gpa_too_many_accounts_is_blind_not_a_crash() -> None:
     assert "-32600" not in row.reason
 
 
+async def test_v2_too_many_accounts_falls_through_to_filtered_gpa() -> None:
+    script = _Script(canonical=None, v2=-32600, gpa=[_program_item()])
+    lookup = await lookup_pumpswap_pool(_rpc(script.transport()), MINT)
+    assert lookup.pool is not None
+    assert lookup.reason == "lookup=getProgramAccounts"
+    assert "getProgramAccountsV2" in script.methods
+    assert "getProgramAccounts" in script.methods
+
+
+async def test_v2_and_legacy_too_many_accounts_are_blind() -> None:
+    script = _Script(canonical=None, v2=-32600, gpa=-32600)
+    lookup = await lookup_pumpswap_pool(_rpc(script.transport()), MINT)
+    assert lookup.pool is None
+    assert lookup.reason == "PumpSwap pool scan failed; lookup=getProgramAccounts"
+
+
 async def test_v2_unavailable_uses_one_legacy_pool() -> None:
     script = _Script(canonical=None, v2=-32601, gpa=[_program_item()])
     lookup = await lookup_pumpswap_pool(_rpc(script.transport()), MINT)

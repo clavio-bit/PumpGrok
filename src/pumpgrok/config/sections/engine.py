@@ -85,6 +85,9 @@ class SafetyThresholds(BaseModel):
     deployer_fail_window_days: float = Field(default=1.0, ge=0)
     # A closed bonding curve on a prior create is a rug. This many rugs FAIL.
     deployer_fail_rugs: float = Field(default=1.0, ge=0)
+    # Early-buyer cluster share of supply, in percent. Paper advisory check.
+    bundler_warn_supply_pct: float = Field(default=10.0, ge=0)
+    bundler_fail_supply_pct: float = Field(default=20.0, ge=0)
 
 
 class SafetySettings(BaseModel):
