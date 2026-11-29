@@ -34,7 +34,6 @@ from pumpgrok.tools.safety.checks.honeypot import HoneypotProbe
 from pumpgrok.tools.safety.score_report import (
     SCORE_SPEC,
     ScoreReportIn,
-    _advisory_rows,
     build_score_report_tool,
 )
 
@@ -60,7 +59,7 @@ def _curve_b64() -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
-def _handler(*, freeze_live: bool, supply: str, holders_ok: bool):
+def _handler(*, freeze_live: bool, supply: str, holders_ok: bool):  # noqa: C901
     curve = _curve_b64()
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -120,6 +119,10 @@ def _handler(*, freeze_live: bool, supply: str, holders_ok: bool):
                 "meta": {"err": None, "logMessages": []},
                 "transaction": {"message": {"accountKeys": [], "instructions": []}},
             }
+        elif method == "getBlock":
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "block"}}
+            )
         else:
             raise AssertionError(f"unexpected method {method}")
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
@@ -405,23 +408,17 @@ async def test_top10_fail_forces_kill_and_blind_carve_out_does_not(
 
 
 async def test_advisory_fail_does_not_force_kill(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _failing_advisory(
-        wanted: set[str], evidence: list[object], clock: object
-    ) -> list[CheckResult]:
-        rows = _advisory_rows(wanted, evidence, clock)  # type: ignore[arg-type]
-        return [
-            CheckResult(
-                id=row.id,
-                status="fail",
-                value=True,
-                threshold=None,
-                weight=Decimal(0),
-                reason="synthetic advisory fail",
-            )
-            for row in rows
-        ]
+    async def _failing_bundler(**_kwargs: object) -> CheckResult:
+        return CheckResult(
+            id="bundler_cluster",
+            status="fail",
+            value=True,
+            threshold=None,
+            weight=Decimal(0),
+            reason="synthetic advisory fail",
+        )
 
-    monkeypatch.setattr("pumpgrok.tools.safety.score_report._advisory_rows", _failing_advisory)
+    monkeypatch.setattr("pumpgrok.tools.safety.score_report.run_bundler_check", _failing_bundler)
     reg, bot = _run_with(
         _handler(freeze_live=False, supply="1000000000000", holders_ok=True), _clear_in()
     )

@@ -16,8 +16,10 @@ lamports only when ``quote_mint`` is native SOL (32 zero bytes) or WSOL.
 Any other quote is decoded and is not reported as SOL.
 
 Accounts shorter than 166 bytes are rejected. Longer accounts decode the
-verified prefix and ignore the tail. The tail is not in the IDL snapshot
-this decoder was checked against, so ``TAIL_STATUS`` stays ASSUMED.
+verified prefix. A 206-byte account is the same prefix plus
+``created_at_slot`` (u64) and ``tax_exempt_creator`` (pubkey), which the
+current IDL appends. Anything past that prefix stays ignored.
+``TAIL_STATUS`` stays ASSUMED for bytes this decoder does not name.
 
 RPC only: this module performs no HTTP reads and references no quote
 endpoint.
@@ -38,6 +40,9 @@ from pumpgrok.tools._common import UNITS_PER_TOKEN
 
 DISCRIMINATOR: Final[bytes] = hashlib.sha256(b"account:BondingCurve").digest()[:8]
 VERIFIED_ACCOUNT_LEN: Final[int] = 166
+# IDL tail after the 166-byte prefix: created_at_slot (u64) + tax_exempt_creator.
+EXTENDED_ACCOUNT_LEN: Final[int] = 206
+_SYSTEM_PROGRAM: Final[str] = "11111111111111111111111111111111"
 # Bytes after the verified IDL struct. None were present on the captured accounts.
 TAIL_STATUS: Final[str] = "ASSUMED"
 
@@ -95,6 +100,8 @@ class CurveState(BaseModel):
     post_complete_base_out: int
     post_complete_quote_in: int
     data_len: int
+    created_at_slot: int = 0
+    tax_exempt_creator: str = _SYSTEM_PROGRAM
 
 
 def _b58(raw: bytes) -> str:
@@ -147,7 +154,18 @@ def _unpack(data: bytes) -> tuple[object, ...]:
         raise CurveDecodeError(f"curve account unpack failed: {type(exc).__name__}") from exc
 
 
-def _state_from(parts: tuple[object, ...], data_len: int) -> CurveState:
+def _tail(data: bytes) -> tuple[int, str]:
+    """``created_at_slot`` and ``tax_exempt_creator`` when the account has them."""
+    created = 0
+    exempt = _SYSTEM_PROGRAM
+    if len(data) >= VERIFIED_ACCOUNT_LEN + 8:
+        created = int.from_bytes(data[VERIFIED_ACCOUNT_LEN : VERIFIED_ACCOUNT_LEN + 8], "little")
+    if len(data) >= EXTENDED_ACCOUNT_LEN:
+        exempt = _b58(data[VERIFIED_ACCOUNT_LEN + 8 : EXTENDED_ACCOUNT_LEN])
+    return created, exempt
+
+
+def _state_from(parts: tuple[object, ...], data: bytes) -> CurveState:
     (
         virtual_token,
         virtual_quote,
@@ -169,6 +187,7 @@ def _state_from(parts: tuple[object, ...], data_len: int) -> CurveState:
         post_base,
         post_quote,
     ) = parts
+    created_at, tax_exempt = _tail(data)
     complete = _require_bool(_as_int(complete_b, "complete"), "complete")
     mayhem = _require_bool(_as_int(mayhem_b, "is_mayhem_mode"), "is_mayhem_mode")
     cashback = _require_bool(_as_int(cashback_b, "is_cashback_coin"), "is_cashback_coin")
@@ -203,7 +222,9 @@ def _state_from(parts: tuple[object, ...], data_len: int) -> CurveState:
         depth=_as_int(depth, "depth"),
         post_complete_base_out=_as_int(post_base, "post_complete_base_out"),
         post_complete_quote_in=_as_int(post_quote, "post_complete_quote_in"),
-        data_len=data_len,
+        data_len=len(data),
+        created_at_slot=created_at,
+        tax_exempt_creator=tax_exempt,
     )
 
 
@@ -249,7 +270,7 @@ def decode_curve_account(data: bytes) -> CurveState:
     Callers map the error to ``DataStale`` / BLIND. A longer account still
     decodes; bytes past the verified prefix are ignored.
     """
-    state = _state_from(_unpack(data), len(data))
+    state = _state_from(_unpack(data), data)
     _check_bounds(state)
     return state
 

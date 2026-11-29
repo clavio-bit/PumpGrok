@@ -7,13 +7,41 @@ endpoint URL must never leave the client boundary (T-02-01).
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 from pumpgrok.core.errors import DataStale
 from pumpgrok.tools.onchain.rpc import RpcClient, RpcError
+from pumpgrok.tools.onchain.token2022_tlv import TlvDecodeError, parse_token2022_mint
 
 # Payload shapes the mint parser cannot walk; each becomes a failed check.
 _MALFORMED = (ArithmeticError, AttributeError, KeyError, TypeError, ValueError)
+
+
+def _mint_from_base64(mint: str, value: dict[str, Any]) -> dict[str, Any] | None:
+    """Decode a raw mint when the RPC did not return ``jsonParsed``."""
+    data = value.get("data")
+    if not isinstance(data, list) or len(data) != 2 or data[1] != "base64":
+        return None
+    if not isinstance(data[0], str):
+        return None
+    try:
+        raw = base64.b64decode(data[0], validate=True)
+        parsed = parse_token2022_mint(raw)
+    except (ValueError, TlvDecodeError):
+        return None
+    return {
+        "ok": True,
+        "mint": mint,
+        "mintAuthority": parsed.mint_authority,
+        "freezeAuthority": parsed.freeze_authority,
+        "decimals": parsed.decimals,
+        "supply": str(parsed.supply),
+        "isInitialized": parsed.is_initialized,
+        "extensions": parsed.extensions,
+        "hasMintAuthority": parsed.mint_authority is not None,
+        "hasFreezeAuthority": parsed.freeze_authority is not None,
+    }
 
 
 async def check_mint(mint: str, rpc: RpcClient) -> dict[str, Any]:
@@ -25,7 +53,13 @@ async def check_mint(mint: str, rpc: RpcClient) -> dict[str, Any]:
 
         value = result["value"]
         data = value.get("data", {})
-        parsed = data.get("parsed", {}) if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            raw_mint = _mint_from_base64(mint, value)
+            return raw_mint or {
+                "ok": False,
+                "error": "Mint account not found or not a token mint",
+            }
+        parsed = data.get("parsed", {})
         info = parsed.get("info", {})
 
         mint_authority = info.get("mintAuthority")

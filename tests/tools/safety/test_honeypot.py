@@ -160,6 +160,57 @@ async def test_pass_records_both_legs_impact_retained_and_routes() -> None:
     assert outcome.source == QUOTE_URL
 
 
+async def test_out_of_range_impact_uses_the_reference_sell_and_still_needs_a_route() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        _assert_quote_only(request)
+        calls["n"] += 1
+        amount = request.url.params["amount"]
+        if calls["n"] == 1:
+            body = _body(
+                input_mint=WSOL_MINT,
+                output_mint=MINT,
+                amount_in=str(PROBE_LAMPORTS),
+                out="1000000000",
+                label="Pump.fun Amm",
+            )
+        elif amount == "1000000000":
+            body = _body(
+                input_mint=MINT,
+                output_mint=WSOL_MINT,
+                amount_in=amount,
+                out="194000000",
+                impact="-100",
+                label="Pump.fun Amm",
+            )
+        else:
+            assert amount == "1000000"
+            body = _body(
+                input_mint=MINT,
+                output_mint=WSOL_MINT,
+                amount_in=amount,
+                out="194000",
+                impact="-100",
+                label="Pump.fun Amm",
+            )
+        return httpx.Response(200, json=body)
+
+    outcome = await run_honeypot_check(mint=MINT, metadata=_meta(), probe=_probe(handler))
+    assert calls["n"] == 3
+    assert outcome.result.status == "pass"
+    assert "priceImpactAnomaly=-100" in outcome.result.reason
+    assert "warning" not in outcome.result.reason
+
+
+async def test_zero_sell_stays_a_fail_when_the_impact_field_is_an_anomaly() -> None:
+    handler, calls = _legs(sell_out="0", sell_impact="-100")
+    outcome = await run_honeypot_check(mint=MINT, metadata=_meta(), probe=_probe(handler))
+    assert calls["n"] == 2
+    assert outcome.result.status == "fail"
+    assert "outAmount is 0" in outcome.result.reason
+
+
 async def test_sell_impact_above_max_slippage_warns_and_still_passes() -> None:
     handler, _calls = _legs(sell_impact="3.01")
     outcome = await run_honeypot_check(mint=MINT, metadata=_meta(), probe=_probe(handler))

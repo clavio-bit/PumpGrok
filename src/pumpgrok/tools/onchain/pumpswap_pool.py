@@ -231,8 +231,19 @@ async def _v2_accounts(rpc: RpcClient, mint: str) -> list[object] | None:
 
 
 async def _read_canonical(rpc: RpcClient, mint: str, address: str) -> PoolLookup | None:
+    """The canonical account, or None when it is absent or the read failed.
+
+    A failed read falls through to ``getProgramAccountsV2`` and then to
+    filtered ``getProgramAccounts``. GATO's pool is this PDA; a Helius
+    ``-32600`` on the unfiltered scan must not be reached when the account
+    itself can be read.
+    """
     try:
-        result = await rpc.call("getAccountInfo", [address, {"encoding": "base64"}])
+        result = await rpc.call(
+            "getAccountInfo",
+            [address, {"encoding": "base64"}],
+            retry_rpc_errors=True,
+        )
     except RpcError:
         return None
     pool = _account_pool(result, address, mint)

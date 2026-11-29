@@ -8,6 +8,7 @@ import pytest
 
 from pumpgrok.tools.onchain.curve_layout import (
     DISCRIMINATOR,
+    EXTENDED_ACCOUNT_LEN,
     LAYOUT_STATUS,
     TAIL_STATUS,
     VERIFIED_ACCOUNT_LEN,
@@ -61,6 +62,20 @@ def test_longer_account_decodes_and_ignores_the_tail() -> None:
     state = decode_curve_account(_open() + b"\xff\x00")
     assert state.data_len == VERIFIED_ACCOUNT_LEN + 2
     assert state.real_sol_reserves_lamports == 367_798_117
+    assert state.created_at_slot == 0
+
+
+def test_206_byte_account_keeps_the_prefix_and_reads_the_tail() -> None:
+    exempt = bytes(range(32))
+    prefix = _open()
+    raw = prefix + (475_237_118).to_bytes(8, "little") + exempt
+    assert len(raw) == EXTENDED_ACCOUNT_LEN
+    state = decode_curve_account(raw)
+    short = decode_curve_account(prefix)
+    assert state.data_len == EXTENDED_ACCOUNT_LEN
+    assert state.created_at_slot == 475_237_118
+    assert state.virtual_token_reserves_units == short.virtual_token_reserves_units
+    assert state.tax_exempt_creator != state.creator
 
 
 def test_exact_49_byte_account_is_rejected() -> None:

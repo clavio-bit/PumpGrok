@@ -32,14 +32,19 @@ from pumpgrok.tools._common import J5, SOLANA_RPC_SOURCE, MintStr, meta_now
 from pumpgrok.tools.onchain.curve_accounts import bonding_curve_address
 from pumpgrok.tools.onchain.curve_layout import CurveDecodeError, decode_curve_account_base64
 from pumpgrok.tools.onchain.pump_events import CreateEvent, EventDecodeError, decode_program_data
-from pumpgrok.tools.onchain.pumpswap_pda import PUMP_PROGRAM, PdaError
+from pumpgrok.tools.onchain.pumpswap_pda import PUMP_PROGRAM, PdaError, pubkey_bytes
 from pumpgrok.tools.onchain.rpc import RpcClient, RpcError
 
 # getSignaturesForAddress accepts at most 1000 signatures per call.
 _PAGE_LIMIT = 1000
-_MAX_PAGES = 2
-# Transaction reads, not signature rows. Stop well before a 5000-row burst.
-_MAX_TX = 64
+_MAX_PAGES = 8
+# Transaction reads, not signature rows. The window and the launch count stop
+# the scan first; this cap only bounds a creator whose slot window is huge.
+_MAX_TX = 96
+# v0 transactions need this set. Version-1 transactions (observed on the
+# public RPC, code -32015 when the cap is 0) need 1, which still accepts v0.
+_TX_VERSION = 1
+_SYSTEM_PROGRAM = "11111111111111111111111111111111"
 # 400ms slots. The window is this many slots, so the same until_slot is stable.
 SLOTS_PER_DAY = 216_000
 _COMMITMENT = "confirmed"
@@ -78,6 +83,7 @@ class DeployerHistoryIn(ToolInput):
     lookback_days: int = Field(default=30, ge=1, le=90)
     until_slot: int | None = Field(default=None, ge=0)
     max_transactions: int | None = Field(default=None, ge=1, le=2_000)
+    subject_mint: MintStr | None = None
 
 
 class DeployerHistoryOut(ToolOutput):
@@ -97,6 +103,9 @@ class DeployerHistoryOut(ToolOutput):
     until_slot: int = Field(default=0, ge=0)
     window_start_slot: int = Field(default=0, ge=0)
     scan_limit: int = Field(default=_MAX_TX, ge=1)
+    rpc_errors: int = Field(default=0, ge=0)
+    unparsed_creates: int = Field(default=0, ge=0)
+    subject_unreadable: bool = False
 
 
 DEPLOYER_HISTORY_SPEC = ToolSpec(
@@ -134,6 +143,9 @@ class _Scan:
     window_start: int
     fail_start: int
     stopped_early: bool
+    rpc_errors: int
+    unparsed_creates: int
+    subject_unreadable: bool
 
 
 def _b58decode(text: str) -> bytes | None:
@@ -165,16 +177,28 @@ def _message(tx: dict[str, Any]) -> dict[str, Any]:
     return message
 
 
-def _account_keys(message: dict[str, Any]) -> list[str]:
-    raw = message.get("accountKeys")
+def _extend_unique(keys: list[str], raw: object) -> None:
     if not isinstance(raw, list):
-        return []
-    keys: list[str] = []
+        return
     for item in raw:
-        if isinstance(item, str):
+        if isinstance(item, str) and item not in keys:
             keys.append(item)
-        elif isinstance(item, dict) and isinstance(item.get("pubkey"), str):
-            keys.append(item["pubkey"])
+
+
+def _account_keys(message: dict[str, Any], tx: dict[str, Any] | None = None) -> list[str]:
+    raw = message.get("accountKeys")
+    keys: list[str] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str):
+                keys.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("pubkey"), str):
+                keys.append(item["pubkey"])
+    meta = tx.get("meta") if isinstance(tx, dict) else None
+    loaded = meta.get("loadedAddresses") if isinstance(meta, dict) else None
+    if isinstance(loaded, dict):
+        _extend_unique(keys, loaded.get("writable"))
+        _extend_unique(keys, loaded.get("readonly"))
     return keys
 
 
@@ -210,7 +234,7 @@ def _ix_data(ix: dict[str, Any]) -> bytes | None:
 
 def _each_instruction(tx: dict[str, Any]) -> list[tuple[dict[str, Any], list[str]]]:
     message = _message(tx)
-    keys = _account_keys(message)
+    keys = _account_keys(message, tx)
     found: list[tuple[dict[str, Any], list[str]]] = []
     raw = message.get("instructions")
     if isinstance(raw, list):
@@ -252,6 +276,36 @@ def _event_mints(lines: list[str], creator: str) -> list[str]:
     return mints
 
 
+def _data_creator(data: bytes) -> bytes | None:
+    """Pubkey argument after the three Borsh strings on create / create_v2."""
+    pos = 8
+    for _index in range(3):
+        if pos + 4 > len(data):
+            return None
+        length = int.from_bytes(data[pos : pos + 4], "little")
+        pos += 4
+        if length > 200 or pos + length > len(data):
+            return None
+        pos += length
+    if pos + 32 > len(data):
+        return None
+    return data[pos : pos + 32]
+
+
+def _creator_matches(data: bytes | None, accounts: list[str], creator: str) -> bool:
+    if creator in accounts:
+        return True
+    if data is None:
+        return False
+    raw = _data_creator(data)
+    if raw is None:
+        return False
+    try:
+        return raw == pubkey_bytes(creator)
+    except PdaError:
+        return False
+
+
 def _instruction_mints(tx: dict[str, Any], creator: str) -> list[str]:
     mints: list[str] = []
     for ix, keys in _each_instruction(tx):
@@ -261,7 +315,7 @@ def _instruction_mints(tx: dict[str, Any], creator: str) -> list[str]:
         if data is None or data[:8] not in _CREATE_DISCS:
             continue
         accounts = _ix_accounts(ix, keys)
-        if len(accounts) < 2 or creator not in accounts:
+        if len(accounts) < 1 or not _creator_matches(data, accounts, creator):
             continue
         mint = accounts[0]
         if mint and mint != creator:
@@ -329,7 +383,7 @@ async def _one_page(rpc: RpcClient, creator: str, before: str | None) -> list[ob
     if before is not None:
         options["before"] = before
     try:
-        sigs = await rpc.call("getSignaturesForAddress", [creator, options])
+        sigs = await rpc.call("getSignaturesForAddress", [creator, options], retry_rpc_errors=True)
     except RpcError as exc:
         raise DataStale(f"onchain.deployer_history upstream failed creator={creator}") from exc
     if not isinstance(sigs, list):
@@ -350,11 +404,17 @@ async def _curve_flag(rpc: RpcClient, mint: str, creator: str) -> str:
     return _flag_account(result, creator)
 
 
+def _names_creator(state: object, creator: str) -> bool:
+    curve_creator = getattr(state, "creator", "")
+    exempt = getattr(state, "tax_exempt_creator", "")
+    if curve_creator == creator:
+        return True
+    return bool(exempt) and exempt != _SYSTEM_PROGRAM and exempt == creator
+
+
 def _flag_account(result: object, creator: str) -> str:
-    if not isinstance(result, dict):
-        return "unknown"
-    value = result.get("value")
-    if value is None:
+    value = result.get("value") if isinstance(result, dict) else None
+    if isinstance(result, dict) and value is None:
         return "closed"
     if not isinstance(value, dict):
         return "unknown"
@@ -362,7 +422,7 @@ def _flag_account(result: object, creator: str) -> str:
         state = decode_curve_account_base64(value.get("data"))
     except CurveDecodeError:
         return "unknown"
-    if state.creator == creator:
+    if _names_creator(state, creator):
         return "match"
     return "other"
 
@@ -424,6 +484,7 @@ async def _confirm_tx(
             mints.append(mint)
     if not mints and _unparsed_create(lines):
         scan.undetermined = True
+        scan.unparsed_creates += 1
         return
     for mint in mints:
         decided = await _confirm_mint(
@@ -442,21 +503,24 @@ async def _confirm_tx(
             return
 
 
-async def _load_tx(rpc: RpcClient, signature: str) -> Any:
+async def _load_tx(rpc: RpcClient, signature: str) -> tuple[Any, bool]:
+    """The transaction, and whether the RPC call itself failed."""
     try:
-        return await rpc.call(
+        result = await rpc.call(
             "getTransaction",
             [
                 signature,
                 {
                     "encoding": "jsonParsed",
-                    "maxSupportedTransactionVersion": 0,
+                    "maxSupportedTransactionVersion": _TX_VERSION,
                     "commitment": _COMMITMENT,
                 },
             ],
+            retry_rpc_errors=True,
         )
     except RpcError:
-        return None
+        return None, True
+    return result, False
 
 
 def _block_time(entry: dict[str, Any]) -> int | None:
@@ -486,7 +550,11 @@ async def _inspect_entry(
         scan.truncated = True
         return "stop"
     scan.inspected += 1
-    tx = await _load_tx(rpc, signature)
+    tx, rpc_failed = await _load_tx(rpc, signature)
+    if rpc_failed:
+        scan.rpc_errors += 1
+        scan.undetermined = True
+        return "next"
     if tx is None:
         scan.undetermined = True
         return "next"
@@ -580,10 +648,19 @@ async def _scan(
         window_start=_window_start(until_slot, lookback_days),
         fail_start=_window_start(until_slot, fail_window_days),
         stopped_early=False,
+        rpc_errors=0,
+        unparsed_creates=0,
+        subject_unreadable=False,
     )
     before: str | None = None
     for page_index in range(_MAX_PAGES):
-        page = await _one_page(rpc, creator, before)
+        try:
+            page = await _one_page(rpc, creator, before)
+        except DataStale:
+            scan.rpc_errors += 1
+            scan.undetermined = True
+            scan.truncated = True
+            return scan
         if not page:
             return scan
         action = await _consume_page(
@@ -599,6 +676,7 @@ async def _scan(
             return scan
         cursor = _cursor(page)
         if cursor is None or cursor == before:
+            scan.truncated = True
             scan.undetermined = True
             return scan
         before = cursor
@@ -629,7 +707,7 @@ def _payload(
         "worst_pnl_pct": None,
         "is_known_bad": scan.rugs >= fail_rugs,
         "first_seen_at": datetime.fromtimestamp(min(stamps), UTC) if stamps else None,
-        "recent_signatures": [item.signature for item in ordered[:10]],
+        "recent_signatures": [item.signature for item in ordered[:10] if item.signature],
         "mints": [item.mint for item in ordered],
         "truncated": scan.truncated,
         "undetermined": scan.undetermined,
@@ -637,6 +715,9 @@ def _payload(
         "until_slot": scan.until_slot,
         "window_start_slot": scan.window_start,
         "scan_limit": tx_limit,
+        "rpc_errors": scan.rpc_errors,
+        "unparsed_creates": scan.unparsed_creates,
+        "subject_unreadable": scan.subject_unreadable,
         "meta": meta_now(
             SOLANA_RPC_SOURCE,
             inp.correlation_id or (str(a) if (a := ambient_correlation()) else None),
@@ -672,6 +753,8 @@ async def run_deployer_history(
         fail_rugs=_positive(fail_rugs, _DEFAULT_FAIL_RUGS),
         tx_limit=tx_limit,
     )
+    if inp.subject_mint is not None:
+        await _seed_subject(scan, rpc, inp.creator, inp.subject_mint)
     out = _payload(
         inp,
         rpc,
@@ -680,6 +763,29 @@ async def run_deployer_history(
         tx_limit=tx_limit,
     )
     return DeployerHistoryOut.model_validate(out).model_dump()
+
+
+async def _seed_subject(scan: _Scan, rpc: RpcClient, creator: str, mint: str) -> None:
+    """The audited mint counts when its curve names this creator.
+
+    A curve that cannot be read leaves ``subject_unreadable`` so the check
+    stays BLIND instead of reporting zero launches. A curve owned by someone
+    else is not this creator's coin.
+    """
+    if _known(scan.launches, mint):
+        return
+    flag = await _curve_flag(rpc, mint, creator)
+    if flag == "unknown":
+        scan.subject_unreadable = True
+        scan.undetermined = True
+        return
+    if flag not in ("match", "closed"):
+        return
+    # The slot is the window edge so a seeded mint counts as a launch without
+    # pretending it was created inside the one-day fail burst.
+    scan.launches.append(_Launch(mint, "", scan.window_start, None))
+    if flag == "closed":
+        scan.rugs += 1
 
 
 def build_deployer_history_tool(rpc: RpcClient) -> Tool:

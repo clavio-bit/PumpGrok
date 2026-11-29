@@ -74,7 +74,7 @@ def _history_result(method: str) -> object | None:
     return None
 
 
-def _handler(
+def _handler(  # noqa: C901
     *, holders_ok: bool = True, jsonparsed_ok: bool = True, signatures_ok: bool = True
 ) -> Callable[[httpx.Request], httpx.Response]:
     curve = _curve_b64()
@@ -136,6 +136,11 @@ def _handler(
                     200, json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32005}}
                 )
             result = [{"signature": "d1", "slot": 1, "blockTime": _NOW - 100}]
+        elif method == "getBlock":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "block"}},
+            )
         else:
             result = _required_history(method)
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})

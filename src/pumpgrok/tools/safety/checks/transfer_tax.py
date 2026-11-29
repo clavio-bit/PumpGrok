@@ -25,6 +25,7 @@ forces KILL. This module never signs and never sends a transaction.
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Literal
@@ -32,6 +33,7 @@ from typing import Any, Literal
 from pumpgrok.config.settings import SafetyThresholds
 from pumpgrok.tools._common import SOLANA_RPC_SOURCE
 from pumpgrok.tools.onchain.rpc import RpcClient, RpcError
+from pumpgrok.tools.onchain.token2022_tlv import TlvDecodeError, parse_token2022_mint
 from pumpgrok.tools.safety.checks import CheckResult
 
 SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"  # noqa: S105
@@ -182,9 +184,7 @@ def _fee_state(extensions: list[Any]) -> dict[str, Any] | None:
     """The ``transferFeeConfig`` state, or ``None`` when that extension is absent."""
     found: dict[str, Any] | None = None
     for item in extensions:
-        if not isinstance(item, dict):
-            raise _Undecodable
-        if item.get("extension") != _FEE_EXTENSION:
+        if not isinstance(item, dict) or item.get("extension") != _FEE_EXTENSION:
             continue
         state = item.get("state")
         if not isinstance(state, dict):
@@ -250,6 +250,88 @@ def _scored(older: _Fee, newer: _Fee, epoch: int, thresholds: SafetyThresholds) 
     )
 
 
+async def _base64_mint(mint: str, rpc: RpcClient) -> tuple[bytes, str | None, int | None] | None:
+    """Second read when ``jsonParsed`` could not be decoded."""
+    try:
+        result = await rpc.call(
+            "getAccountInfo", [mint, {"encoding": "base64"}], retry_rpc_errors=True
+        )
+    except RpcError:
+        return None
+    return _raw_mint(result)
+
+
+def _raw_mint(result: object) -> tuple[bytes, str | None, int | None] | None:
+    """Account bytes, owner, and slot when ``getAccountInfo`` returned base64."""
+    if not isinstance(result, dict):
+        return None
+    value = result.get("value")
+    if not isinstance(value, dict):
+        return None
+    data = value.get("data")
+    if not isinstance(data, list) or len(data) != 2 or data[1] != "base64":
+        return None
+    if not isinstance(data[0], str):
+        return None
+    try:
+        raw = base64.b64decode(data[0], validate=True)
+    except (ValueError, TypeError):
+        return None
+    owner = value.get("owner")
+    return raw, owner if isinstance(owner, str) else None, _slot_of(result)
+
+
+def _zero_row(
+    kind: Literal["spl-token", "token-2022", "unknown"], thresholds: SafetyThresholds
+) -> CheckResult:
+    return _row(
+        "pass",
+        value=0.0,
+        reason=_zero_reason(kind),
+        threshold=_threshold_text(thresholds),
+    )
+
+
+def _from_tlv(raw: bytes, owner: str | None, thresholds: SafetyThresholds) -> CheckResult | None:
+    """A finished row, or None when a fee is present and the epoch is still required."""
+    try:
+        mint = parse_token2022_mint(raw)
+    except TlvDecodeError:
+        return _blind("mint unreadable or extension data undecodable")
+    token22 = owner == TOKEN_2022_PROGRAM or (owner != SPL_TOKEN_PROGRAM and len(raw) > 82)
+    if not token22:
+        return _zero_row("spl-token", thresholds)
+    if mint.fee is None:
+        return _zero_row("token-2022", thresholds)
+    return None
+
+
+async def _score_tlv(
+    raw: bytes,
+    owner: str | None,
+    slot: int | None,
+    rpc: RpcClient,
+    thresholds: SafetyThresholds,
+) -> TransferTaxOutcome:
+    row = _from_tlv(raw, owner, thresholds)
+    if row is not None:
+        return _outcome(row, slot)
+    try:
+        mint = parse_token2022_mint(raw)
+        if mint.fee is None:
+            raise _Undecodable
+        older = _Fee(
+            epoch=mint.fee[0].epoch, maximum_fee=mint.fee[0].maximum_fee, bps=mint.fee[0].bps
+        )
+        newer = _Fee(
+            epoch=mint.fee[1].epoch, maximum_fee=mint.fee[1].maximum_fee, bps=mint.fee[1].bps
+        )
+        epoch = await _current_epoch(rpc)
+    except (_Undecodable, TlvDecodeError):
+        return _outcome(_blind("mint unreadable or extension data undecodable"), slot)
+    return _outcome(_scored(older, newer, epoch, thresholds), slot)
+
+
 async def run_transfer_tax_check(
     *,
     mint: str,
@@ -258,30 +340,35 @@ async def run_transfer_tax_check(
 ) -> TransferTaxOutcome:
     """Read ``mint`` and score its transfer fee against the configured percents."""
     try:
-        result = await rpc.call("getAccountInfo", [mint, {"encoding": "jsonParsed"}])
-        view = _view(result)
-    except (RpcError, _Undecodable):
-        return _outcome(_blind("mint unreadable or extension data undecodable"), None)
-    if view.kind == "spl-token":
-        row = _row(
-            "pass",
-            value=0.0,
-            reason=_zero_reason(view.kind),
-            threshold=_threshold_text(thresholds),
+        result = await rpc.call(
+            "getAccountInfo", [mint, {"encoding": "jsonParsed"}], retry_rpc_errors=True
         )
-        return _outcome(row, view.slot)
+    except RpcError:
+        return _outcome(_blind("mint unreadable or extension data undecodable"), None)
+    raw_view = _raw_mint(result)
+    if raw_view is not None:
+        raw, owner, slot = raw_view
+        return await _score_tlv(raw, owner, slot, rpc, thresholds)
+    try:
+        view = _view(result)
+    except _Undecodable:
+        raw_view = await _base64_mint(mint, rpc)
+        if raw_view is None:
+            return _outcome(_blind("mint unreadable or extension data undecodable"), None)
+        raw, owner, slot = raw_view
+        return await _score_tlv(raw, owner, slot, rpc, thresholds)
+    return await _score_parsed(view, rpc, thresholds)
+
+
+async def _score_parsed(
+    view: _MintView, rpc: RpcClient, thresholds: SafetyThresholds
+) -> TransferTaxOutcome:
+    if view.kind == "spl-token":
+        return _outcome(_zero_row(view.kind, thresholds), view.slot)
     try:
         state = _fee_state(view.extensions)
         if state is None:
-            return _outcome(
-                _row(
-                    "pass",
-                    value=0.0,
-                    reason=_zero_reason(view.kind),
-                    threshold=_threshold_text(thresholds),
-                ),
-                view.slot,
-            )
+            return _outcome(_zero_row(view.kind, thresholds), view.slot)
         older = _parse_fee(state.get("olderTransferFee"))
         newer = _parse_fee(state.get("newerTransferFee"))
         epoch = await _current_epoch(rpc)
