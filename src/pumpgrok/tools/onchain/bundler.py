@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pumpgrok.config.settings import SafetyThresholds
 from pumpgrok.tools.onchain.curve_layout import CurveDecodeError, decode_curve_account_base64
@@ -33,7 +33,9 @@ _MAX_SIG_PAGES = 4
 _SLOT_SPAN = 2
 _MAX_TX = 24
 _MAX_FUNDING = 16
-_MAX_BALANCES = 16
+_MAX_BALANCES = 8
+_FUNDER_LOOKBACK = 8
+_FUNDER_SLOT_GAP = 25
 _PROGRAM_DATA = "Program data: "
 _WEIGHT = Decimal(0)
 _HUNDRED = Decimal(100)
@@ -52,6 +54,7 @@ class _Early:
     funder_of: dict[str, str]
     incomplete: bool
     reason: str
+    undecodable: int = 0
 
 
 def _blind(reason: str, thresholds: SafetyThresholds) -> CheckResult:
@@ -250,20 +253,22 @@ def _log_lines(tx: dict[str, Any]) -> list[str]:
     return [line for line in logs if isinstance(line, str)]
 
 
-def _buyers_in(tx: dict[str, Any], mint: str, slot: int) -> list[_Buyer]:
+def _buyers_in(tx: dict[str, Any], mint: str, slot: int) -> tuple[list[_Buyer], int]:
     found: list[_Buyer] = []
+    undecodable = 0
     for line in _log_lines(tx):
         if not line.startswith(_PROGRAM_DATA):
             continue
         try:
             event = decode_program_data(line[len(_PROGRAM_DATA) :].strip())
         except EventDecodeError:
+            undecodable += 1
             continue
         if not isinstance(event, TradeEvent) or not event.is_buy or event.mint != mint:
             continue
         if event.user and event.token_amount > 0:
             found.append(_Buyer(event.user, slot, event.token_amount))
-    return found
+    return found, undecodable
 
 
 def _transfer(ix: dict[str, Any]) -> tuple[str, str] | None:
@@ -401,72 +406,62 @@ async def _supply(rpc: RpcClient, mint: str) -> int | None:
     return None
 
 
-def _ranked(buyers: list[_Buyer], members: set[str]) -> list[str]:
-    totals: dict[str, int] = defaultdict(int)
-    for buyer in buyers:
-        if buyer.wallet in members:
-            totals[buyer.wallet] += buyer.tokens
-    return sorted(totals, key=lambda wallet: (-totals[wallet], wallet))
-
-
-async def _share(
+async def _held(
     rpc: RpcClient, buyers: list[_Buyer], members: list[str], mint: str
-) -> tuple[Decimal | None, bool]:
-    """Percent of supply held, and whether some clustered wallets were not read."""
-    supply = await _supply(rpc, mint)
-    if supply is None:
-        return None, True
-    ranked = _ranked(buyers, set(members))
-    truncated = len(ranked) > _MAX_BALANCES
-    held = 0
-    for wallet in ranked[:_MAX_BALANCES]:
+) -> tuple[int | None, bool]:
+    """Tokens still held by ``members``. The bool is true when a balance was missed."""
+    del buyers
+    total = 0
+    for wallet in members[:_MAX_BALANCES]:
         balance = await _balance(rpc, wallet, mint)
         if balance is None:
             return None, True
-        held += balance
-    return (Decimal(held) * _HUNDRED) / Decimal(supply), truncated
+        total += balance
+    if len(members) > _MAX_BALANCES:
+        return None, True
+    return total, False
+
+
+def _largest_group(groups: list[list[str]], buyers: list[_Buyer]) -> tuple[list[str], int]:
+    """The cluster that bought the most tokens. Ties break toward more wallets."""
+    best: list[str] = []
+    best_tokens = -1
+    for group in groups:
+        members = set(group)
+        bought = sum(buyer.tokens for buyer in buyers if buyer.wallet in members)
+        if bought > best_tokens or (bought == best_tokens and len(group) > len(best)):
+            best = group
+            best_tokens = bought
+    return best, max(best_tokens, 0)
 
 
 def _status_row(
-    pct: Decimal, *, truncated: bool, thresholds: SafetyThresholds, wallets: int
+    bought_pct: Decimal,
+    held_pct: Decimal | None,
+    *,
+    thresholds: SafetyThresholds,
+    wallets: int,
 ) -> CheckResult:
+    """Status follows tokens bought. Held is reported and does not decide."""
     fail_at = Decimal(str(thresholds.bundler_fail_supply_pct))
     warn_at = Decimal(str(thresholds.bundler_warn_supply_pct))
     text = _threshold_text(thresholds)
-    shown = format(pct, "f")
-    if pct >= fail_at:
-        return CheckResult(
-            id="bundler_cluster",
-            status="fail",
-            value=float(pct),
-            threshold=text,
-            weight=_WEIGHT,
-            reason=f"clustered early buyers hold {shown}% of supply across {wallets} wallets",
-        )
-    if pct >= warn_at:
-        return CheckResult(
-            id="bundler_cluster",
-            status="warn",
-            value=float(pct),
-            threshold=text,
-            weight=_WEIGHT,
-            reason=(
-                f"clustered early buyers hold {shown}% of supply across {wallets} wallets"
-                + ("; balance read truncated" if truncated else "")
-            ),
-        )
-    if truncated:
-        return _blind(
-            f"clustered supply is at least {shown}% but the balance read was truncated",
-            thresholds,
-        )
+    bought = format(bought_pct, "f")
+    held = "unread" if held_pct is None else format(held_pct, "f")
+    reason = f"largest cluster bought {bought}% of supply ({wallets} wallets); still held {held}%"
+    if bought_pct >= fail_at:
+        status: Literal["pass", "warn", "fail"] = "fail"
+    elif bought_pct >= warn_at:
+        status = "warn"
+    else:
+        status = "pass"
     return CheckResult(
         id="bundler_cluster",
-        status="pass",
-        value=float(pct),
+        status=status,
+        value=float(bought_pct),
         threshold=text,
         weight=_WEIGHT,
-        reason=f"clustered early buyers hold {shown}% of supply across {wallets} wallets",
+        reason=reason,
     )
 
 
@@ -482,6 +477,7 @@ async def _read_early(rpc: RpcClient, mint: str, curve_account: str) -> _Early:
     incomplete = len(signatures) > _MAX_TX
     buyers: list[_Buyer] = []
     funder_of: dict[str, str] = {}
+    undecodable = 0
     loaded = 0
     for signature in signatures:
         if loaded >= _MAX_TX:
@@ -496,19 +492,68 @@ async def _read_early(rpc: RpcClient, mint: str, curve_account: str) -> _Early:
         tx_slot = tx.get("slot")
         if not isinstance(tx_slot, int) or isinstance(tx_slot, bool):
             tx_slot = slot
-        found = _buyers_in(tx, mint, tx_slot)
+        found, bad = _buyers_in(tx, mint, tx_slot)
         buyers.extend(found)
+        undecodable += bad
         funder_of.update(_funders(tx, {buyer.wallet for buyer in found}))
-    return _Early(buyers, funder_of, incomplete, "")
+    failed_hop = await _prior_funders(rpc, buyers, funder_of)
+    if failed_hop:
+        incomplete = True
+    reason = ""
+    if undecodable:
+        reason = f"undecodable program events={undecodable}"
+        incomplete = True
+    return _Early(buyers, funder_of, incomplete, reason, undecodable)
 
 
-def _flatten(groups: list[list[str]]) -> list[str]:
-    found: list[str] = []
-    for group in groups:
-        for wallet in group:
-            if wallet not in found:
-                found.append(wallet)
-    return found
+def _buy_slot(buyers: list[_Buyer], wallet: str) -> int:
+    slots = [buyer.slot for buyer in buyers if buyer.wallet == wallet]
+    return min(slots) if slots else 0
+
+
+async def _prior_funders(rpc: RpcClient, buyers: list[_Buyer], funder_of: dict[str, str]) -> bool:
+    """Fill funders from transfers shortly before the buy. True when a read failed."""
+    wallets = list(dict.fromkeys(buyer.wallet for buyer in buyers if buyer.wallet not in funder_of))
+    failed = False
+    for wallet in wallets[:_MAX_BALANCES]:
+        buy_slot = _buy_slot(buyers, wallet)
+        try:
+            sigs = await rpc.call(
+                "getSignaturesForAddress",
+                [wallet, {"limit": _FUNDER_LOOKBACK, "commitment": "confirmed"}],
+                retry_rpc_errors=True,
+            )
+        except RpcError:
+            failed = True
+            continue
+        if not isinstance(sigs, list):
+            failed = True
+            continue
+        looked = 0
+        for entry in sigs:
+            if looked >= 3 or wallet in funder_of:
+                break
+            if not isinstance(entry, dict):
+                continue
+            slot = entry.get("slot")
+            signature = entry.get("signature")
+            if (
+                isinstance(slot, bool)
+                or not isinstance(slot, int)
+                or not isinstance(signature, str)
+                or slot >= buy_slot
+                or buy_slot - slot > _FUNDER_SLOT_GAP
+            ):
+                continue
+            looked += 1
+            tx = await _load_tx(rpc, signature)
+            if tx is None:
+                failed = True
+                continue
+            found = _funders(tx, {wallet})
+            if wallet in found:
+                funder_of[wallet] = found[wallet]
+    return failed
 
 
 async def run_bundler_check(
@@ -518,32 +563,40 @@ async def run_bundler_check(
     rpc: RpcClient,
     thresholds: SafetyThresholds,
 ) -> CheckResult:
-    """Score early-buyer clusters. Incomplete data is BLIND."""
+    """Score the largest early-buyer cluster by tokens bought. Incomplete data is BLIND."""
     early = await _read_early(rpc, mint, curve_account)
-    if early.incomplete and not early.buyers and early.reason:
-        return _blind(early.reason, thresholds)
+    if early.undecodable:
+        detail = early.reason or f"undecodable program events={early.undecodable}"
+        return _blind(detail, thresholds)
+    if early.incomplete:
+        detail = early.reason or (
+            "early-buyer window was truncated before a cluster could be ruled out"
+        )
+        return _blind(detail, thresholds)
     groups = _components(early.buyers, early.funder_of)
-    members = _flatten(groups)
+    members, bought = _largest_group(groups, early.buyers)
     if not members:
-        if early.incomplete:
-            return _blind(
-                "early-buyer window was truncated before a cluster could be ruled out",
-                thresholds,
-            )
         return CheckResult(
             id="bundler_cluster",
             status="pass",
             value=0.0,
             threshold=_threshold_text(thresholds),
             weight=_WEIGHT,
-            reason="no clustered early buyers in the creation slot window",
+            reason=(
+                "no clustered early buyers in the creation slot window; bought 0%; still held 0%"
+            ),
         )
-    pct, balance_truncated = await _share(rpc, early.buyers, members, mint)
-    if pct is None:
-        return _blind("clustered buyer balances were not readable", thresholds)
+    supply = await _supply(rpc, mint)
+    if supply is None:
+        return _blind("token supply was not readable", thresholds)
+    bought_pct = (Decimal(bought) * _HUNDRED) / Decimal(supply)
+    held_raw, held_failed = await _held(rpc, early.buyers, members, mint)
+    held_pct = None
+    if not held_failed and held_raw is not None:
+        held_pct = (Decimal(held_raw) * _HUNDRED) / Decimal(supply)
     return _status_row(
-        pct,
-        truncated=early.incomplete or balance_truncated,
+        bought_pct,
+        held_pct,
         thresholds=thresholds,
         wallets=len(members),
     )

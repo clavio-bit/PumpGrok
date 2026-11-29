@@ -184,7 +184,9 @@ def _fee_state(extensions: list[Any]) -> dict[str, Any] | None:
     """The ``transferFeeConfig`` state, or ``None`` when that extension is absent."""
     found: dict[str, Any] | None = None
     for item in extensions:
-        if not isinstance(item, dict) or item.get("extension") != _FEE_EXTENSION:
+        if not isinstance(item, dict):
+            raise _Undecodable
+        if item.get("extension") != _FEE_EXTENSION:
             continue
         state = item.get("state")
         if not isinstance(state, dict):
@@ -292,17 +294,83 @@ def _zero_row(
     )
 
 
+def _accepted_owner(owner: str | None) -> Literal["spl-token", "token-2022"] | None:
+    if owner == SPL_TOKEN_PROGRAM:
+        return "spl-token"
+    if owner == TOKEN_2022_PROGRAM:
+        return "token-2022"
+    return None
+
+
+def _unknown_extensions(names: list[str]) -> list[str]:
+    known = {
+        "transferFeeConfig",
+        "transferFeeAmount",
+        "mintCloseAuthority",
+        "confidentialTransferMint",
+        "confidentialTransferAccount",
+        "defaultAccountState",
+        "immutableOwner",
+        "memoTransfer",
+        "nonTransferable",
+        "interestBearingConfig",
+        "cpiGuard",
+        "permanentDelegate",
+        "nonTransferableAccount",
+        "transferHook",
+        "transferHookAccount",
+        "confidentialTransferFeeConfig",
+        "confidentialTransferFeeAmount",
+        "metadataPointer",
+        "tokenMetadata",
+        "groupPointer",
+        "tokenGroup",
+        "groupMemberPointer",
+        "tokenGroupMember",
+        "confidentialMintBurn",
+        "scaledUiAmount",
+        "pausable",
+        "pausableAccount",
+        "permissionedBurn",
+    }
+    return [name for name in names if name not in known]
+
+
 def _from_tlv(raw: bytes, owner: str | None, thresholds: SafetyThresholds) -> CheckResult | None:
-    """A finished row, or None when a fee is present and the epoch is still required."""
+    """A finished row, or None when a fee is present and the epoch is still required.
+
+    Only the SPL Token and Token-2022 programs are accepted. Any other owner,
+    a malformed TLV, or an extension type this decoder does not name is BLIND.
+    """
+    program = _accepted_owner(owner)
+    if program is None:
+        return _blind("mint owner is not SPL Token or Token-2022")
     try:
-        mint = parse_token2022_mint(raw)
+        mint = parse_token2022_mint(raw, owner=owner)
     except TlvDecodeError:
         return _blind("mint unreadable or extension data undecodable")
-    token22 = owner == TOKEN_2022_PROGRAM or (owner != SPL_TOKEN_PROGRAM and len(raw) > 82)
-    if not token22:
-        return _zero_row("spl-token", thresholds)
+    blocked = _tlv_block(raw, program, mint, thresholds)
+    if blocked is not None:
+        return blocked
     if mint.fee is None:
-        return _zero_row("token-2022", thresholds)
+        return _zero_row(program, thresholds)
+    return None
+
+
+def _tlv_block(
+    raw: bytes,
+    program: Literal["spl-token", "token-2022"],
+    mint: object,
+    thresholds: SafetyThresholds,
+) -> CheckResult | None:
+    del thresholds
+    names = getattr(mint, "extensions", [])
+    unknown = _unknown_extensions(list(names))
+    if unknown:
+        listed = ", ".join(unknown)
+        return _blind(f"unknown token-2022 extension types: {listed}")
+    if program == "spl-token" and (len(raw) != 82 or names):
+        return _blind("SPL Token mint has unexpected extension bytes")
     return None
 
 
@@ -363,6 +431,8 @@ async def run_transfer_tax_check(
 async def _score_parsed(
     view: _MintView, rpc: RpcClient, thresholds: SafetyThresholds
 ) -> TransferTaxOutcome:
+    if view.kind == "unknown":
+        return _outcome(_blind("mint owner is not SPL Token or Token-2022"), view.slot)
     if view.kind == "spl-token":
         return _outcome(_zero_row(view.kind, thresholds), view.slot)
     try:

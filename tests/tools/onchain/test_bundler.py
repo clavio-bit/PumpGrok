@@ -150,6 +150,8 @@ class _Script:
                 result = _buy_tx(match[0], match[1], match[2])
             elif method == "getTokenSupply":
                 result = {"value": {"amount": str(SUPPLY), "decimals": 6}}
+            elif method == "getSignaturesForAddress":
+                result = []
             elif method == "getTokenAccountsByOwner":
                 amount = state.balances[params[0]]
                 result = {
@@ -236,9 +238,11 @@ async def test_shared_funder_clusters_across_one_wallet_each() -> None:
             result = _block([("a", USER_A), ("b", USER_B)])
         elif method == "getTransaction":
             user = USER_A if params[0] == "a" else USER_B
-            result = _buy_tx(params[0], user, 1, funder=FUNDER)
+            result = _buy_tx(params[0], user, 120_000, funder=FUNDER)
         elif method == "getTokenSupply":
             result = {"value": {"amount": str(SUPPLY), "decimals": 6}}
+        elif method == "getSignaturesForAddress":
+            result = []
         elif method == "getTokenAccountsByOwner":
             result = {
                 "value": [
@@ -262,3 +266,65 @@ async def test_shared_funder_clusters_across_one_wallet_each() -> None:
     row = await run_bundler_check(mint=MINT, curve_account=CURVE, rpc=rpc, thresholds=_thresholds())
     assert row.status == "fail"
     assert row.value == 24
+    assert "bought" in row.reason
+    assert "still held" in row.reason
+
+
+async def test_sold_out_bundle_fails_on_tokens_bought() -> None:
+    row = await run_bundler_check(
+        mint=MINT,
+        curve_account=CURVE,
+        rpc=_Script(
+            balances={USER_A: 0, USER_B: 0},
+            signatures=[("a", USER_A, 150_000), ("b", USER_B, 150_000)],
+        ).client(),
+        thresholds=_thresholds(),
+    )
+    assert row.status == "fail"
+    assert row.value == 30
+    assert "bought 30" in row.reason
+    assert "still held 0" in row.reason
+
+
+async def test_undecodable_event_is_blind() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        if method == "getAccountInfo":
+            result: object = _curve()
+        elif method == "getBlock":
+            result = _block([("a", USER_A)])
+        elif method == "getTransaction":
+            tx = _buy_tx("a", USER_A, 1)
+            logs = tx["meta"]["logMessages"]  # type: ignore[index]
+            assert isinstance(logs, list)
+            logs.append("Program data: @@@")
+            result = tx
+        elif method == "getTokenSupply":
+            result = {"value": {"amount": str(SUPPLY), "decimals": 6}}
+        elif method == "getSignaturesForAddress":
+            result = []
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    rpc = RpcClient(
+        ["https://rpc.invalid"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        FixtureClock(start=START),
+        random.Random(1),
+    )
+    row = await run_bundler_check(mint=MINT, curve_account=CURVE, rpc=rpc, thresholds=_thresholds())
+    assert row.status == "blind"
+    assert "undecodable program events=1" in row.reason
+
+
+async def test_two_runs_on_the_same_fixture_match() -> None:
+    script = _Script(balances={USER_A: 0, USER_B: 0})
+    first = await run_bundler_check(
+        mint=MINT, curve_account=CURVE, rpc=script.client(), thresholds=_thresholds()
+    )
+    second = await run_bundler_check(
+        mint=MINT, curve_account=CURVE, rpc=script.client(), thresholds=_thresholds()
+    )
+    assert (first.status, first.value, first.reason) == (second.status, second.value, second.reason)

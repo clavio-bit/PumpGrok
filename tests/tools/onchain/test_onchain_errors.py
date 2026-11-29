@@ -53,7 +53,7 @@ def _bad_body() -> RpcClient:
 
 
 def _raising(rpc: RpcClient) -> RpcClient:
-    async def boom(method: str, params: list[Any]) -> Any:
+    async def boom(method: str, params: list[Any], **_kwargs: Any) -> Any:
         raise RuntimeError("unexpected")
 
     rpc.call = boom  # type: ignore[method-assign]

@@ -19,7 +19,7 @@ _MALFORMED = (ArithmeticError, AttributeError, KeyError, TypeError, ValueError)
 async def holder_snapshot(mint: str, rpc: RpcClient, limit: int = 20) -> dict[str, Any]:
     """Return concentration stats over the largest accounts sample."""
     try:
-        result = await rpc.call("getTokenLargestAccounts", [mint])
+        result = await rpc.call("getTokenLargestAccounts", [mint], retry_rpc_errors=True)
         value = result.get("value") if isinstance(result, dict) else result
         if not value:
             return {"ok": False, "error": "No largest accounts returned", "mint": mint}

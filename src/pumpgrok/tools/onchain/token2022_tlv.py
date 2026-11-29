@@ -48,6 +48,9 @@ EXTENSION_NAMES: dict[int, str] = {
     27: "pausableAccount",
     28: "permissionedBurn",
 }
+SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"  # noqa: S105
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"  # noqa: S105
+ACCEPTED_MINT_OWNERS = frozenset({SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM})
 _TRANSFER_FEE = 1
 _BASE_MINT_LEN = 82
 _ACCOUNT_TYPE_OFFSET = 165
@@ -157,12 +160,16 @@ def _tlv(data: bytes) -> tuple[list[str], tuple[TransferFeeSchedule, TransferFee
     return names, fee
 
 
-def parse_token2022_mint(data: bytes) -> Token2022Mint:
+def parse_token2022_mint(data: bytes, *, owner: str | None = None) -> Token2022Mint:
     """Decode a mint account. A classic 82-byte mint has no extensions.
 
-    Raises :class:`TlvDecodeError` only when the bytes are not a mint or the
-    TLV stream is truncated. Unknown extension types are kept by name.
+    ``owner`` when supplied must be the SPL Token or Token-2022 program.
+    Any other owner raises :class:`TlvDecodeError`. Unknown extension types
+    are kept under ``unknown_<n>`` so the safety check can stay blind.
+    A truncated TLV also raises.
     """
+    if owner is not None and owner not in ACCEPTED_MINT_OWNERS:
+        raise TlvDecodeError("mint owner is not SPL Token or Token-2022")
     decimals, supply, initialized, mint_auth, freeze_auth = _base_mint(data)
     if len(data) == _BASE_MINT_LEN:
         names: list[str] = []

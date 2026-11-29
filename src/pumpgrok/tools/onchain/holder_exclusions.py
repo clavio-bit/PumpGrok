@@ -189,14 +189,32 @@ def _share(rows: list[dict[str, Any]], count: int) -> Decimal:
     return min(Decimal(1), total)
 
 
+async def _owners_batch(rpc: RpcClient, addresses: list[str]) -> list[str | None]:
+    """One ``getMultipleAccounts`` for the holder sample. A failed batch is blind."""
+    if not addresses:
+        return []
+    try:
+        result = await rpc.call(
+            "getMultipleAccounts",
+            [addresses, {"encoding": "jsonParsed"}],
+            retry_rpc_errors=True,
+        )
+    except RpcError as exc:
+        raise DataStale("holder owners unreadable") from exc
+    values = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(values, list) or len(values) != len(addresses):
+        raise DataStale("holder owners malformed")
+    return [_owner_of({"value": item}) for item in values]
+
+
 async def _with_owners(rpc: RpcClient, rows: list[Any]) -> list[dict[str, Any]]:
-    owned: list[dict[str, Any]] = []
+    addresses: list[str] = []
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("address"), str):
             raise DataStale("onchain.top_holders snapshot malformed")
-        address = row["address"]
-        owned.append({**row, "owner": await _owner(rpc, address)})
-    return owned
+        addresses.append(row["address"])
+    owners = await _owners_batch(rpc, addresses)
+    return [{**row, "owner": owner} for row, owner in zip(rows, owners, strict=True)]
 
 
 def _partition(

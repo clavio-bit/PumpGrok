@@ -65,6 +65,19 @@ def test_bundler_blind_without_the_live_passes_is_kill() -> None:
     assert _apply_paper_caps("CONDITIONAL", _clean(extra="fail")) == "KILL"
 
 
+def test_bundler_fail_caps_clear_and_does_not_lift_kill() -> None:
+    rows = _clean(bundler="fail")
+    assert _apply_paper_caps("CLEAR", rows) == "CONDITIONAL"
+    assert _apply_paper_caps("CONDITIONAL", rows) == "CONDITIONAL"
+    assert _apply_paper_caps("KILL", rows) == "KILL"
+
+
+def test_bundler_warn_does_not_cap() -> None:
+    rows = _clean(bundler="warn")
+    assert _apply_paper_caps("CLEAR", rows) == "CLEAR"
+    assert _apply_paper_caps("KILL", rows) == "KILL"
+
+
 def test_deployer_warn_blocks_clear() -> None:
     rows = _clean(bundler="pass", deployer="warn")
     assert _apply_paper_caps("CLEAR", rows) == "CONDITIONAL"
@@ -120,8 +133,12 @@ def test_dangerous_token2022_extension_fails_and_kills() -> None:
     assert _verdict(Decimal(100), True, SafetyThresholds()) == "KILL"
     assert check_token2022_extensions({}).status == "blind"
     assert check_token2022_extensions({"extensions": []}).status == "pass"
-    benign = check_token2022_extensions({"extensions": [{"extension": "metadataPointer"}, 5]})
-    assert benign.status == "warn"
+    benign = check_token2022_extensions({"extensions": [{"extension": "metadataPointer"}]})
+    assert benign.status == "pass"
+    malformed = check_token2022_extensions({"extensions": [{"extension": "metadataPointer"}, 5]})
+    assert malformed.status == "blind"
+    unknown = check_token2022_extensions({"extensions": ["unknown_99"]})
+    assert unknown.status == "blind"
 
 
 def test_unscored_liquidity_is_blind() -> None:

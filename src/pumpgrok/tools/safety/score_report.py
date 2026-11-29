@@ -182,9 +182,9 @@ _LOWER_IS_STRICTER: frozenset[str] = frozenset(
     }
 )
 
-# Logical RPC calls for one score. The deployer scan and the bundler window
-# are both capped; retries do not consume this budget.
-REPORT_REQUEST_BUDGET = 320
+# Logical RPC calls for one score. Cache hits do not spend this. The deployer
+# scan and the bundler window stay inside the cap; top-10 is read first.
+REPORT_REQUEST_BUDGET = 160
 
 
 def _stricter(key: str, configured: float, requested: float) -> float:
@@ -256,7 +256,7 @@ def _creator_on(payload: dict[str, Any] | None, *keys: str) -> str | None:
     return None
 
 
-async def _creator_from_curve(rpc: RpcClient, curve_account: str) -> str | None:
+async def _curve_state(rpc: RpcClient, curve_account: str) -> object | None:
     try:
         result = await rpc.call("getAccountInfo", [curve_account, {"encoding": "base64"}])
     except RpcError:
@@ -267,14 +267,27 @@ async def _creator_from_curve(rpc: RpcClient, curve_account: str) -> str | None:
     if not isinstance(value, dict):
         return None
     try:
-        state = decode_curve_account_base64(value.get("data"))
+        return decode_curve_account_base64(value.get("data"))
     except CurveDecodeError:
         return None
-    if state.tax_exempt_creator not in ("", "11111111111111111111111111111111"):
-        exempt = _usable_creator(state.tax_exempt_creator)
-        if exempt is not None:
-            return exempt
-    return _usable_creator(state.creator)
+
+
+async def _creator_from_curve(rpc: RpcClient, curve_account: str) -> str | None:
+    state = await _curve_state(rpc, curve_account)
+    if state is None:
+        return None
+    return _usable_creator(getattr(state, "creator", None))
+
+
+def _exempt_creator(state: object) -> str | None:
+    """A second wallet to scan when it is not the curve creator."""
+    exempt = getattr(state, "tax_exempt_creator", "")
+    creator = getattr(state, "creator", "")
+    if not isinstance(exempt, str) or exempt in ("", "11111111111111111111111111111111"):
+        return None
+    if exempt == creator:
+        return None
+    return _usable_creator(exempt)
 
 
 async def _resolve_creator(
@@ -315,35 +328,26 @@ async def _read_all(
         if {"mint_authority", "freeze_authority"} & needed
         else None
     )
-    lp = (
-        await _fetch(run_lp_status(LpStatusIn(mint=inp.mint, curve_account=inp.curve_account), rpc))
-        if "lp_status" in needed
-        else None
-    )
     meta = (
         await _fetch(run_token_metadata(TokenMetadataIn(mint=inp.mint), rpc))
         if {"token2022_extensions", "honeypot"} & needed
         else None
     )
-    # Curve account and PumpSwap base vault are removed before the share is
-    # scored. A failed pool lookup returns blind_reason and a zero share, so
-    # the unread vault cannot fail the check or trip the top-5 veto.
+    # Top-10 runs before the pool scan and the deployer/bundler windows so a
+    # rate limit from those scans cannot be what makes the holder sample blind.
     top = (
         await _fetch(run_concentration(inp.mint, inp.curve_account, rpc))
         if "top10_concentration" in needed
         else None
     )
+    lp = (
+        await _fetch(run_lp_status(LpStatusIn(mint=inp.mint, curve_account=inp.curve_account), rpc))
+        if "lp_status" in needed
+        else None
+    )
     creator = await _resolve_creator(inp, rpc, lp) if "deployer_history" in needed else inp.creator
     dep = (
-        await _fetch(
-            run_deployer_history(
-                DeployerHistoryIn(creator=creator, subject_mint=inp.mint),
-                rpc,
-                fail_launches=int(thresholds.deployer_fail_launches),
-                fail_window_days=int(thresholds.deployer_fail_window_days),
-                fail_rugs=int(thresholds.deployer_fail_rugs),
-            )
-        )
+        await _deployer_reading(inp, rpc, thresholds, creator)
         if "deployer_history" in needed and creator is not None
         else None
     )
@@ -362,6 +366,72 @@ async def _read_all(
         else None
     )
     return _Readings(auth=auth, lp=lp, meta=meta, top=top, dep=dep, liq=liq, creator=creator)
+
+
+_STATUS_RANK = {"fail": 3, "blind": 2, "warn": 1, "pass": 0}
+
+
+def _history_unreadable() -> dict[str, Any]:
+    """A scan that could not be read. The check stays BLIND with rpc_error."""
+    return {
+        "tokens_seen": 0,
+        "rugs": 0,
+        "fail_window_launches": 0,
+        "truncated": True,
+        "undetermined": True,
+        "rpc_errors": 1,
+        "unparsed_creates": 0,
+        "subject_unreadable": False,
+        "mints": [],
+    }
+
+
+async def _one_history(
+    rpc: RpcClient,
+    creator: str,
+    *,
+    subject_mint: str | None,
+    thresholds: SafetyThresholds,
+) -> dict[str, Any]:
+    try:
+        return await run_deployer_history(
+            DeployerHistoryIn(creator=creator, subject_mint=subject_mint),
+            rpc,
+            fail_launches=int(thresholds.deployer_fail_launches),
+            fail_window_days=int(thresholds.deployer_fail_window_days),
+            fail_rugs=int(thresholds.deployer_fail_rugs),
+        )
+    except DataStale:
+        return _history_unreadable()
+
+
+def _worst_history(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """The payload whose check status is the most severe."""
+    if len(parts) == 1:
+        return parts[0]
+    scored = [(check_deployer_history(part), part) for part in parts]
+    scored.sort(key=lambda item: _STATUS_RANK[item[0].status], reverse=True)
+    return scored[0][1]
+
+
+async def _deployer_reading(
+    inp: ScoreReportIn,
+    rpc: RpcClient,
+    thresholds: SafetyThresholds,
+    creator: str,
+) -> dict[str, Any]:
+    """Scan the curve creator, and a different tax-exempt creator, keep the worst."""
+    state = await _curve_state(rpc, inp.curve_account)
+    curve_creator = _usable_creator(getattr(state, "creator", None)) if state is not None else None
+    exempt = _exempt_creator(state) if state is not None else None
+    primary = curve_creator or creator
+    parts = [
+        await _one_history(rpc, primary, subject_mint=inp.mint, thresholds=thresholds),
+    ]
+    extra = [wallet for wallet in (creator, exempt) if wallet and wallet != primary]
+    for wallet in extra:
+        parts.append(await _one_history(rpc, wallet, subject_mint=None, thresholds=thresholds))
+    return _worst_history(parts)
 
 
 def _reader_row(
@@ -462,7 +532,7 @@ def _reader_rows(
                     lambda dep: check_deployer_history(dep, active),
                     clock,
                     weight=Decimal("0.10"),
-                    blind_reason="creator window unreadable",
+                    blind_reason="deployer history unreadable; rpc_error=1",
                     evidence=evidence,
                 )
             )
@@ -564,17 +634,22 @@ def _cap_clear(
 def _apply_paper_caps(
     verdict: Literal["CLEAR", "CONDITIONAL", "KILL"], rows: list[CheckResult]
 ) -> Literal["CLEAR", "CONDITIONAL", "KILL"]:
-    """Bundler BLIND and a deployer WARN cannot leave the report CLEAR.
+    """Paper caps. A KILL from any other check stays a KILL.
 
-    In paper, bundler BLIND is at most CONDITIONAL, and only when honeypot,
-    lp_status and liquidity_depth are live passes. Otherwise that BLIND is
-    KILL. A deployer_history WARN is at most CONDITIONAL. A KILL stays a KILL.
+    Bundler WARN is an advisory note and does not change the verdict.
+    Bundler FAIL caps CLEAR at CONDITIONAL and never forces KILL.
+    Bundler BLIND is at most CONDITIONAL, and only when honeypot, lp_status
+    and liquidity_depth are live passes. Otherwise that BLIND is KILL.
+    A deployer_history WARN is at most CONDITIONAL.
     """
     if verdict == "KILL":
         return verdict
     if _status(rows, "deployer_history") == "warn":
         verdict = _cap_clear(verdict)
-    if _status(rows, "bundler_cluster") != "blind":
+    bundler = _status(rows, "bundler_cluster")
+    if bundler == "fail":
+        return _cap_clear(verdict)
+    if bundler != "blind":
         return verdict
     live = all(
         _status(rows, check_id) == "pass"

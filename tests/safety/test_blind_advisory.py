@@ -79,7 +79,7 @@ def _handler(  # noqa: C901
 ) -> Callable[[httpx.Request], httpx.Response]:
     curve = _curve_b64()
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: C901
         body = json.loads(request.content.decode("utf-8"))
         method, params = body["method"], body["params"]
         if method == "getAccountInfo":
@@ -91,7 +91,9 @@ def _handler(  # noqa: C901
                 result = {
                     "context": {"slot": 11},
                     "value": {
+                        "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
                         "data": {
+                            "program": "spl-token",
                             "parsed": {
                                 "info": {
                                     "mintAuthority": None,
@@ -101,8 +103,8 @@ def _handler(  # noqa: C901
                                     "isInitialized": True,
                                     "extensions": [],
                                 }
-                            }
-                        }
+                            },
+                        },
                     },
                 }
             else:
@@ -136,6 +138,9 @@ def _handler(  # noqa: C901
                     200, json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32005}}
                 )
             result = [{"signature": "d1", "slot": 1, "blockTime": _NOW - 100}]
+        elif method == "getMultipleAccounts":
+            addresses = params[0] if isinstance(params[0], list) else []
+            result = {"value": [{"data": {"parsed": {"info": {}}}} for _address in addresses]}
         elif method == "getBlock":
             return httpx.Response(
                 200,

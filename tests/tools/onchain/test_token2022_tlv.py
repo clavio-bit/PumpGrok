@@ -94,6 +94,43 @@ def _rpc(account: dict[str, object]) -> RpcClient:
     )
 
 
+def _mint_account(raw: bytes, owner: str) -> dict[str, object]:
+    return {
+        "context": {"slot": 1},
+        "value": {"owner": owner, "data": [base64.b64encode(raw).decode("ascii"), "base64"]},
+    }
+
+
+async def test_foreign_owner_on_an_82_byte_mint_is_blind() -> None:
+    raw = bytearray(82)
+    raw[44] = 6
+    raw[45] = 1
+    account = _mint_account(bytes(raw), "11111111111111111111111111111111")
+    outcome = await run_transfer_tax_check(
+        mint=GATO["mint"], rpc=_rpc(account), thresholds=SafetyThresholds()
+    )
+    assert outcome.result.status == "blind"
+    assert "owner" in outcome.result.reason
+
+
+async def test_unknown_extension_is_blind() -> None:
+    base = bytearray(82)
+    base[44] = 6
+    base[45] = 1
+    base.extend(b"\x00" * (165 - len(base)))
+    base.append(1)
+    unknown = struct.pack("<HH", 99, 4) + b"\x01\x02\x03\x04"
+    raw = bytes(base) + unknown
+    account = _mint_account(raw, TOKEN_2022_PROGRAM)
+    outcome = await run_transfer_tax_check(
+        mint=GATO["mint"], rpc=_rpc(account), thresholds=SafetyThresholds()
+    )
+    assert outcome.result.status == "blind"
+    assert "unknown" in outcome.result.reason
+    row = check_token2022_extensions({"extensions": ["unknown_99"]})
+    assert row.status == "blind"
+
+
 async def test_gato_base64_account_passes_transfer_tax_at_zero() -> None:
     account = GATO["account"]
     outcome = await run_transfer_tax_check(
