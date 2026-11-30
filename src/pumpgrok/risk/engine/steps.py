@@ -50,6 +50,7 @@ class _EngineSteps:
         _get_reserves: Callable[[str], tuple[int, int] | None] | None
         _usdc_sizing: bool
         _sol_price_usdc: Decimal | None
+        _session_kill_unreadable: bool
 
         def _fold(self) -> LedgerState: ...
         def _now_ts(self) -> str: ...
@@ -274,6 +275,8 @@ class _EngineSteps:
             raise _Fail("reputation_degraded", "reputation book degraded")
         if ctx.open_breakers:
             raise _Fail("breaker_open", f"breaker={sorted(ctx.open_breakers)[0]}")
+        if ctx.is_buy and self._session_kill_unreadable:
+            raise _Fail("breaker_open", "session_kill_registry_unreadable")
         if ctx.order.mint in ctx.killed:
             raise _Fail("breaker_open", f"risk_kill:{ctx.order.mint}")
         if ctx.half_blocked:

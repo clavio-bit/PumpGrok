@@ -20,7 +20,7 @@ from pumpgrok.tools.onchain.deployer_history import (
 from pumpgrok.tools.onchain.pumpswap_pda import PUMP_PROGRAM, _encode, pubkey_bytes
 from pumpgrok.tools.onchain.rpc import RpcClient
 from pumpgrok.tools.safety.checks.readers import check_deployer_history
-from pumpgrok.tools.safety.score_report import _worst_history
+from pumpgrok.tools.safety.score_report import _worst_history, creator_wallets
 
 CREATOR = _encode(bytes([7]) + bytes(31))
 OTHER = _encode(bytes([8]) + bytes(31))
@@ -272,6 +272,22 @@ def test_three_launches_with_rpc_error_is_blind_and_a_proven_rug_still_fails() -
         }
     )
     assert failed.status == "fail"
+
+
+def test_worst_history_uses_the_active_fail_threshold() -> None:
+    active = SafetyThresholds(deployer_fail_launches=2)
+    burst = {"tokens_seen": 2, "rugs": 0, "fail_window_launches": 2, "mints": ["burst"]}
+    serial = {"tokens_seen": 4, "rugs": 0, "fail_window_launches": 0, "mints": ["serial"]}
+    assert check_deployer_history(burst).status == "pass"
+    assert check_deployer_history(burst, active).status == "fail"
+    chosen = _worst_history([serial, burst], active)
+    assert chosen["mints"] == ["burst"]
+    assert check_deployer_history(chosen, active).status == "fail"
+
+
+def test_equal_creator_wallets_are_scanned_once() -> None:
+    assert creator_wallets("WalletA", "WalletA", "WalletA") == ["WalletA"]
+    assert creator_wallets("WalletA", "WalletB", "WalletA") == ["WalletA", "WalletB"]
 
 
 def test_differing_tax_exempt_keeps_the_worst_status() -> None:

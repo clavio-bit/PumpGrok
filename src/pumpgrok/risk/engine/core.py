@@ -42,6 +42,7 @@ from pumpgrok.risk.engine.rules import (
 from pumpgrok.risk.engine.steps import _EngineSteps
 from pumpgrok.risk.killswitch import SEAT_RE, FlattenOrder, KillState, KillSwitch
 from pumpgrok.risk.limits import EngineLimits
+from pumpgrok.risk.session_kills import SessionKillFileError, read_session_kills
 
 
 class RiskEngine(_EngineSteps):
@@ -73,6 +74,7 @@ class RiskEngine(_EngineSteps):
         reputation: ReputationBook | None = None,
         usdc_sizing: bool = False,
         sol_price_usdc: Decimal | None = None,
+        session_kill_path: Path | str | None = None,
     ) -> None:
         self._store = store
         self._budget = budget
@@ -99,6 +101,8 @@ class RiskEngine(_EngineSteps):
         # A missing price refuses the buy. Replay leaves this off.
         self._usdc_sizing = usdc_sizing
         self._sol_price_usdc = sol_price_usdc
+        self._session_kill_path = session_kill_path
+        self._session_kill_unreadable = False
         self._decisions: dict[str, RiskDecision] = {}
         # Breaker name -> order_hash of the order holding its admitted probe.
         self._probe_owners: dict[str, str] = {}
@@ -185,11 +189,24 @@ class RiskEngine(_EngineSteps):
             return None
         return (state.source, state.reason, state.flatten_requested)
 
+    def _session_kill_token(self) -> str:
+        """Cache token for the file registry. Unreadable stays distinct from empty."""
+        try:
+            kills = read_session_kills(self._session_kill_path)
+        except SessionKillFileError:
+            return "unreadable"
+        return ",".join(f"{mint}={reason}" for mint, reason in sorted(kills.items()))
+
     def _killed_mints(self) -> set[str]:
-        """Mints under a session RISK KILL verdict (upgrade-plan RISK-005)."""
-        if not self._scan_kill_verdicts:
-            return set()
+        """Mints under a ledger KILL verdict or the append-only session file."""
         killed: set[str] = set()
+        try:
+            killed.update(read_session_kills(self._session_kill_path))
+            self._session_kill_unreadable = False
+        except SessionKillFileError:
+            self._session_kill_unreadable = True
+        if not self._scan_kill_verdicts:
+            return killed
         for event in self._store.read(limit=None):
             if event["type"] != "JournalNote":
                 continue
@@ -334,6 +351,7 @@ class RiskEngine(_EngineSteps):
             f"|{int(kill.active)}|{kill.source}|{kill.reason}"
             f"|{','.join(sorted(self._breakers.open_breakers()))}"
             f"|{','.join(sorted(self._breakers.half_open_breakers()))}"
+            f"|{self._session_kill_token()}"
         )
 
     def _new_ctx(

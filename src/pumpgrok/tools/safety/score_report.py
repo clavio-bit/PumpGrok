@@ -38,12 +38,14 @@ from pumpgrok.core.errors import DataStale
 from pumpgrok.core.ids import Clock, ambient_correlation
 from pumpgrok.core.side_effect import SideEffect
 from pumpgrok.core.tool import RetryPolicy, Tool, ToolInput, ToolOutput, ToolSpec, tool
+from pumpgrok.risk.session_kills import SessionKillFileError, read_session_kills
 from pumpgrok.tools._common import SOLANA_RPC_SOURCE, MintStr, meta_now, utcnow
 from pumpgrok.tools.market.liquidity import LiquidityIn, run_liquidity
 from pumpgrok.tools.onchain.authorities_tool import AuthoritiesIn, run_authorities
 from pumpgrok.tools.onchain.bundler import run_bundler_check
 from pumpgrok.tools.onchain.curve_layout import CurveDecodeError, decode_curve_account_base64
 from pumpgrok.tools.onchain.deployer_history import DeployerHistoryIn, run_deployer_history
+from pumpgrok.tools.onchain.helius_creates import DEFAULT_INDEX_BASE, CreateIndexConfig
 from pumpgrok.tools.onchain.holder_exclusions import run_concentration
 from pumpgrok.tools.onchain.lp_status import LpStatusIn, run_lp_status
 from pumpgrok.tools.onchain.pumpswap_pool import lookup_pumpswap_pool
@@ -179,6 +181,11 @@ _LOWER_IS_STRICTER: frozenset[str] = frozenset(
         "deployer_fail_rugs",
         "bundler_warn_supply_pct",
         "bundler_fail_supply_pct",
+        "bundler_buyer_cap",
+        "bundler_funder_page_limit",
+        "bundler_funder_page_budget",
+        "deployer_index_page_limit",
+        "deployer_index_page_budget",
     }
 )
 
@@ -320,6 +327,7 @@ async def _read_all(
     *,
     intended_lamports: int,
     thresholds: SafetyThresholds,
+    index_base_url: str,
 ) -> _Readings:
     """Run only the readers the runnable checks need, in the fixed reader order."""
     needed: set[str] = set(runnable)
@@ -347,7 +355,7 @@ async def _read_all(
     )
     creator = await _resolve_creator(inp, rpc, lp) if "deployer_history" in needed else inp.creator
     dep = (
-        await _deployer_reading(inp, rpc, thresholds, creator)
+        await _deployer_reading(inp, rpc, thresholds, creator, index_base_url=index_base_url)
         if "deployer_history" in needed and creator is not None
         else None
     )
@@ -386,12 +394,28 @@ def _history_unreadable() -> dict[str, Any]:
     }
 
 
+def _index_config(
+    rpc: RpcClient, thresholds: SafetyThresholds, base_url: str
+) -> CreateIndexConfig | None:
+    """The enhanced-transaction reader, or None when no key may be sent."""
+    key = rpc.api_key_for(base_url)
+    if key is None:
+        return None
+    return CreateIndexConfig(
+        base_url=base_url,
+        page_limit=int(thresholds.deployer_index_page_limit),
+        page_budget=int(thresholds.deployer_index_page_budget),
+        api_key=key,
+    )
+
+
 async def _one_history(
     rpc: RpcClient,
     creator: str,
     *,
     subject_mint: str | None,
     thresholds: SafetyThresholds,
+    index: CreateIndexConfig | None,
 ) -> dict[str, Any]:
     try:
         return await run_deployer_history(
@@ -400,18 +424,31 @@ async def _one_history(
             fail_launches=int(thresholds.deployer_fail_launches),
             fail_window_days=int(thresholds.deployer_fail_window_days),
             fail_rugs=int(thresholds.deployer_fail_rugs),
+            index=index,
         )
     except DataStale:
         return _history_unreadable()
 
 
-def _worst_history(parts: list[dict[str, Any]]) -> dict[str, Any]:
-    """The payload whose check status is the most severe."""
+def _worst_history(
+    parts: list[dict[str, Any]], thresholds: SafetyThresholds | None = None
+) -> dict[str, Any]:
+    """The payload whose status is worst under the active thresholds, not the defaults."""
+    active = thresholds if thresholds is not None else SafetyThresholds()
     if len(parts) == 1:
         return parts[0]
-    scored = [(check_deployer_history(part), part) for part in parts]
+    scored = [(check_deployer_history(part, active), part) for part in parts]
     scored.sort(key=lambda item: _STATUS_RANK[item[0].status], reverse=True)
     return scored[0][1]
+
+
+def creator_wallets(*wallets: str | None) -> list[str]:
+    """Unique creator addresses, first occurrence kept. Equal wallets are one scan."""
+    found: list[str] = []
+    for wallet in wallets:
+        if wallet and wallet not in found:
+            found.append(wallet)
+    return found
 
 
 async def _deployer_reading(
@@ -419,19 +456,25 @@ async def _deployer_reading(
     rpc: RpcClient,
     thresholds: SafetyThresholds,
     creator: str,
+    *,
+    index_base_url: str,
 ) -> dict[str, Any]:
     """Scan the curve creator, and a different tax-exempt creator, keep the worst."""
     state = await _curve_state(rpc, inp.curve_account)
     curve_creator = _usable_creator(getattr(state, "creator", None)) if state is not None else None
     exempt = _exempt_creator(state) if state is not None else None
     primary = curve_creator or creator
-    parts = [
-        await _one_history(rpc, primary, subject_mint=inp.mint, thresholds=thresholds),
-    ]
-    extra = [wallet for wallet in (creator, exempt) if wallet and wallet != primary]
-    for wallet in extra:
-        parts.append(await _one_history(rpc, wallet, subject_mint=None, thresholds=thresholds))
-    return _worst_history(parts)
+    index = _index_config(rpc, thresholds, index_base_url)
+    wallets = creator_wallets(primary, creator, exempt)
+    parts: list[dict[str, Any]] = []
+    for wallet in wallets:
+        subject = inp.mint if wallet == primary else None
+        parts.append(
+            await _one_history(
+                rpc, wallet, subject_mint=subject, thresholds=thresholds, index=index
+            )
+        )
+    return _worst_history(parts, thresholds)
 
 
 def _reader_row(
@@ -788,12 +831,29 @@ async def _append_honeypot(
     )
 
 
+def _apply_session_kill(
+    verdict: Literal["CLEAR", "CONDITIONAL", "KILL"],
+    mint: str,
+    path: str | None,
+) -> Literal["CLEAR", "CONDITIONAL", "KILL"]:
+    """A recorded session kill forces KILL. It never turns a KILL into anything else."""
+    try:
+        kills = read_session_kills(path)
+    except SessionKillFileError:
+        return "KILL"
+    if mint in kills:
+        return "KILL"
+    return verdict
+
+
 async def run_score_report(
     inp: ScoreReportIn,
     rpc: RpcClient,
     *,
     thresholds: SafetyThresholds | None = None,
     honeypot: HoneypotProbe | None = None,
+    deployer_index_base_url: str = DEFAULT_INDEX_BASE,
+    session_kill_file: str | None = None,
 ) -> dict[str, Any]:
     """Compose the readers and return a validated ``ScoreReportOut`` payload."""
     active = resolve_thresholds(inp.thresholds, thresholds)
@@ -807,7 +867,12 @@ async def run_score_report(
     with rpc.request_budget(REPORT_REQUEST_BUDGET):
         intended = await _intended_lamports(inp, honeypot)
         readings = await _read_all(
-            inp, rpc, runnable, intended_lamports=intended, thresholds=active
+            inp,
+            rpc,
+            runnable,
+            intended_lamports=intended,
+            thresholds=active,
+            index_base_url=deployer_index_base_url,
         )
         rows = _reader_rows(
             inp, runnable, readings, active, evidence, clock=rpc.clock, intended_lamports=intended
@@ -835,9 +900,13 @@ async def run_score_report(
     blind_required, advisory_blind_checks, failed_required = _kill_facts(
         rows, advisory_active=advisory_active
     )
-    verdict = _apply_paper_caps(
-        _verdict(score, hard_veto or bool(blind_required) or bool(failed_required), active),
-        rows,
+    verdict = _apply_session_kill(
+        _apply_paper_caps(
+            _verdict(score, hard_veto or bool(blind_required) or bool(failed_required), active),
+            rows,
+        ),
+        inp.mint,
+        session_kill_file,
     )
 
     out = {
@@ -864,11 +933,20 @@ def build_score_report_tool(
     thresholds: SafetyThresholds | None = None,
     *,
     honeypot: HoneypotProbe | None = None,
+    deployer_index_base_url: str = DEFAULT_INDEX_BASE,
+    session_kill_file: str | None = None,
 ) -> Tool:
     """Bind ``safety.score_report`` to one injected RPC client and thresholds."""
 
     @tool(SCORE_SPEC)
     async def _score_report(payload: ScoreReportIn) -> dict[str, Any]:
-        return await run_score_report(payload, rpc, thresholds=thresholds, honeypot=honeypot)
+        return await run_score_report(
+            payload,
+            rpc,
+            thresholds=thresholds,
+            honeypot=honeypot,
+            deployer_index_base_url=deployer_index_base_url,
+            session_kill_file=session_kill_file,
+        )
 
     return _score_report

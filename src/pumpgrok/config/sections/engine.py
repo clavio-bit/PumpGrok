@@ -88,6 +88,14 @@ class SafetyThresholds(BaseModel):
     # Early-buyer cluster share of supply, in percent. Paper advisory check.
     bundler_warn_supply_pct: float = Field(default=10.0, ge=0)
     bundler_fail_supply_pct: float = Field(default=20.0, ge=0)
+    # Early buyers loaded from the creation window. Hitting the cap is BLIND.
+    bundler_buyer_cap: float = Field(default=64.0, ge=1, le=500)
+    # One-hop funder lookback. A full page that is not exhausted is BLIND.
+    bundler_funder_page_limit: float = Field(default=100.0, ge=1, le=1000)
+    bundler_funder_page_budget: float = Field(default=3.0, ge=1, le=20)
+    # Helius enhanced-transaction pages for one creator. Separate from the RPC budget.
+    deployer_index_page_limit: float = Field(default=100.0, ge=1, le=100)
+    deployer_index_page_budget: float = Field(default=4.0, ge=1, le=20)
 
 
 class SafetySettings(BaseModel):
@@ -101,6 +109,10 @@ class SafetySettings(BaseModel):
     position_watch_interval_s: float = Field(default=30.0, ge=0)
     # Open positions read per poll. The rest wait for a later tick.
     position_watch_max_per_poll: int = Field(default=1, ge=0)
+    # Keyless Helius enhanced-transaction origin. The key stays in rpc.api_key.
+    deployer_index_base_url: str = "https://mainnet.helius-rpc.com"
+    # Append-only mint kills. The engine reads this and never rewrites it.
+    session_kill_file: str = "var/desk/session_kills.jsonl"
     honeypot_probe_sol: Decimal | None = Field(
         default=None,
         description=(
@@ -109,6 +121,14 @@ class SafetySettings(BaseModel):
             "SOL/USDC price, and is BLIND when that price is unavailable."
         ),
     )
+
+    @field_validator("deployer_index_base_url")
+    @classmethod
+    def _tls_index_url(cls, value: str) -> str:
+        text = value.strip().rstrip("/")
+        if not text.startswith("https://") or "api-key=" in text.lower() or "?" in text:
+            raise ValueError("deployer_index_base_url must be a keyless https origin")
+        return text
 
     @field_validator("honeypot_probe_sol")
     @classmethod

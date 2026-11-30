@@ -184,9 +184,19 @@ def _register_trading(
     store: LedgerStore,
     clock: Clock,
     honeypot: HoneypotProbe | None = None,
+    deployer_index_base_url: str = "https://mainnet.helius-rpc.com",
+    session_kill_file: str = "var/desk/session_kills.jsonl",
 ) -> None:
     """Scoring, quote/simulate/place/cancel and position tools (real adapter)."""
-    reg.register(build_score_report_tool(rpc, thresholds, honeypot=honeypot))
+    reg.register(
+        build_score_report_tool(
+            rpc,
+            thresholds,
+            honeypot=honeypot,
+            deployer_index_base_url=deployer_index_base_url,
+            session_kill_file=session_kill_file,
+        )
+    )
     reg.register(build_quote_tool(adapter, clock))
     reg.register(build_simulate_tool(adapter, clock))
     reg.register(build_place_tool(adapter, lambda: budget, clock))
@@ -372,6 +382,7 @@ def build_operator_registry(
         get_reserves=curves.last.get,
         usdc_sizing=True,
         sol_price_usdc=sol_price_usdc,
+        session_kill_path=settings.safety.session_kill_file,
     )
     # R62: a missing file is an empty healthy book; a corrupt file quarantines
     # to a degraded book, which refuses buys with reputation_degraded. The degraded marker
@@ -406,6 +417,8 @@ def build_operator_registry(
         thresholds=settings.safety.thresholds,
         store=store,
         clock=active_clock,
+        deployer_index_base_url=settings.safety.deployer_index_base_url,
+        session_kill_file=settings.safety.session_kill_file,
         honeypot=HoneypotProbe(
             client=client,
             probe_lamports=intended_probe_lamports(
