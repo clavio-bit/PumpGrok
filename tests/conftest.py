@@ -16,6 +16,7 @@ import websockets.asyncio.client
 
 import pumpgrok.engine.monitor
 from harness import NetworkBlocked
+from pumpgrok.risk.session_kills import session_kill_path
 
 _MESSAGE = "outbound network is blocked in tests; use httpx.MockTransport"
 
@@ -26,6 +27,16 @@ def _blocked_sync(*_args: Any, **_kwargs: Any) -> Any:
 
 async def _blocked_async(*_args: Any, **_kwargs: Any) -> Any:
     raise NetworkBlocked(_MESSAGE)
+
+
+@pytest.fixture(autouse=True)
+def _session_kill_registry_present() -> None:
+    """The desk registry is required. Tests do not create or edit an operator file."""
+    path = session_kill_path()
+    if path.is_file():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
 
 
 @pytest.fixture(autouse=True)

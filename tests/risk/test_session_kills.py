@@ -11,6 +11,8 @@ from pumpgrok.risk.session_kills import (
     SessionKillFileError,
     append_session_kill,
     read_session_kills,
+    repo_root,
+    session_kill_path,
 )
 from pumpgrok.tools.safety.score_report import _apply_session_kill
 
@@ -26,8 +28,25 @@ def test_append_keeps_earlier_lines_and_the_first_reason(tmp_path: Path) -> None
     assert json.loads(lines[0])["reason"] == "session rug"
 
 
-def test_missing_file_is_empty(tmp_path: Path) -> None:
-    assert read_session_kills(tmp_path / "absent.jsonl") == {}
+def test_missing_file_kills_every_mint(tmp_path: Path) -> None:
+    missing = tmp_path / "absent.jsonl"
+    with pytest.raises(SessionKillFileError):
+        read_session_kills(missing)
+    assert _apply_session_kill("CONDITIONAL", "MintA", str(missing)) == "KILL"
+    assert _apply_session_kill("CLEAR", "MintB", str(missing)) == "KILL"
+
+
+def test_path_is_absolute_and_ignores_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    planted = tmp_path / "var" / "desk" / "session_kills.jsonl"
+    planted.parent.mkdir(parents=True)
+    planted.write_text('{"mint": "FromCwd", "reason": "no"}\n', encoding="utf-8")
+    resolved = session_kill_path()
+    assert resolved.is_absolute()
+    assert resolved == (repo_root() / "var" / "desk" / "session_kills.jsonl").resolve()
+    assert "FromCwd" not in resolved.read_text(encoding="utf-8")
+    anchored = session_kill_path("var/desk/session_kills.jsonl")
+    assert anchored == resolved
 
 
 def test_malformed_line_is_an_error(tmp_path: Path) -> None:

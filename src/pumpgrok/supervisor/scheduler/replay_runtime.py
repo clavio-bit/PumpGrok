@@ -218,6 +218,12 @@ def open_replay_runtime(
     try:
         store.set_meta("initial_equity_lamports", str(budget.paper_equity_lamports))
         curves = FixtureCurveSource(dataset, clock)
+        # Replay does not read the operator registry. An empty file next to the
+        # ledger keeps the run deterministic and is not the missing-file KILL.
+        replay_kills = (target.parent / "session_kills.jsonl").resolve()
+        if not replay_kills.is_file():
+            replay_kills.parent.mkdir(parents=True, exist_ok=True)
+            replay_kills.write_text("", encoding="utf-8")
         risk = RiskEngine(
             store=store,
             budget=budget,
@@ -229,6 +235,7 @@ def open_replay_runtime(
             # not leak rows into the deterministic ledger.
             env={},
             get_reserves=curves.reserves,
+            session_kill_path=replay_kills,
         )
         adapter = PaperAdapter(
             store=store,

@@ -58,6 +58,7 @@ from pumpgrok.replay.clock import Clock, WallClock
 from pumpgrok.risk.alert_channel import AlertChannel, build_alert_channel
 from pumpgrok.risk.engine import RiskEngine
 from pumpgrok.risk.killswitch import killswitch_file
+from pumpgrok.risk.session_kills import session_kill_path
 from pumpgrok.tools import build_registry, register_read_tools
 from pumpgrok.tools.desk._memory import MemoryBank
 from pumpgrok.tools.desk.brief import build_brief_tool
@@ -151,6 +152,7 @@ def build_gateway_registry(  # noqa: PLR0913 - keyword-only wiring inputs, one c
     store = LedgerStore(ledger_path)
     budget = settings.risk
     latch = killswitch_file(data_dir)
+    kill_registry = session_kill_path(settings.safety.session_kill_file)
     engine = RiskEngine(
         store=store,
         budget=budget,
@@ -159,6 +161,7 @@ def build_gateway_registry(  # noqa: PLR0913 - keyword-only wiring inputs, one c
         limits=settings.limits,
         mode="paper",
         killswitch_path=latch,
+        session_kill_path=kill_registry,
         alert_channel=(
             alert_channel
             if alert_channel is not None
@@ -182,7 +185,13 @@ def build_gateway_registry(  # noqa: PLR0913 - keyword-only wiring inputs, one c
     mode = settings.effective_mode
 
     register_read_tools(reg, rpc)
-    reg.register(build_score_report_tool(rpc, settings.safety.thresholds))
+    reg.register(
+        build_score_report_tool(
+            rpc,
+            settings.safety.thresholds,
+            session_kill_file=str(kill_registry),
+        )
+    )
     reg.register(build_quote_tool(adapter, active_clock))
     reg.register(build_simulate_tool(adapter, active_clock))
     reg.register(build_place_tool(adapter, lambda: budget, active_clock))
