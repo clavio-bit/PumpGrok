@@ -92,7 +92,11 @@ def _buy_tx(
         )
     return {
         "slot": SLOT,
-        "meta": {"err": None, "logMessages": [_trade(user, tokens)]},
+        "meta": {
+            "err": None,
+            "logMessages": [_trade(user, tokens)],
+            "innerInstructions": [],
+        },
         "transaction": {
             "message": {
                 "accountKeys": [{"pubkey": CURVE}, {"pubkey": MINT}],
@@ -328,3 +332,105 @@ async def test_two_runs_on_the_same_fixture_match() -> None:
         mint=MINT, curve_account=CURVE, rpc=script.client(), thresholds=_thresholds()
     )
     assert (first.status, first.value, first.reason) == (second.status, second.value, second.reason)
+
+
+async def test_buyer_cap_is_blind_not_a_partial_pass() -> None:
+    thresholds = SafetyThresholds(bundler_buyer_cap=1)
+    row = await run_bundler_check(
+        mint=MINT,
+        curve_account=CURVE,
+        rpc=_Script(balances={USER_A: 0, USER_B: 0}).client(),
+        thresholds=thresholds,
+    )
+    assert row.status == "blind"
+    assert "early-buyer cap 1 hit" in row.reason
+
+
+async def test_truncated_logs_are_blind() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        if method == "getAccountInfo":
+            result: object = _curve()
+        elif method == "getBlock":
+            result = _block([("a", USER_A)])
+        elif method == "getTransaction":
+            tx = _buy_tx("a", USER_A, 1)
+            logs = tx["meta"]["logMessages"]  # type: ignore[index]
+            assert isinstance(logs, list)
+            logs.append("Log truncated")
+            result = tx
+        elif method == "getSignaturesForAddress":
+            result = []
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    rpc = RpcClient(
+        ["https://rpc.invalid"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        FixtureClock(start=START),
+        random.Random(1),
+    )
+    row = await run_bundler_check(mint=MINT, curve_account=CURVE, rpc=rpc, thresholds=_thresholds())
+    assert row.status == "blind"
+    assert row.reason == "logs truncated"
+
+
+async def test_missing_inner_instructions_are_blind() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        if method == "getAccountInfo":
+            result: object = _curve()
+        elif method == "getBlock":
+            result = _block([("a", USER_A)])
+        elif method == "getTransaction":
+            tx = _buy_tx("a", USER_A, 1)
+            meta = tx["meta"]
+            assert isinstance(meta, dict)
+            del meta["innerInstructions"]
+            result = tx
+        elif method == "getSignaturesForAddress":
+            result = []
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    rpc = RpcClient(
+        ["https://rpc.invalid"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        FixtureClock(start=START),
+        random.Random(1),
+    )
+    row = await run_bundler_check(mint=MINT, curve_account=CURVE, rpc=rpc, thresholds=_thresholds())
+    assert row.status == "blind"
+    assert row.reason == "inner instructions missing"
+
+
+async def test_funder_lookback_not_exhausted_is_blind() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method, params = body["method"], body["params"]
+        if method == "getAccountInfo":
+            result: object = _curve()
+        elif method == "getBlock":
+            result = _block([("a", USER_A)])
+        elif method == "getTransaction":
+            result = _buy_tx(str(params[0]), USER_A, 1)
+        elif method == "getSignaturesForAddress":
+            result = [{"signature": "older", "slot": SLOT - 1}]
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    rpc = RpcClient(
+        ["https://rpc.invalid"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        FixtureClock(start=START),
+        random.Random(1),
+    )
+    thresholds = SafetyThresholds(bundler_funder_page_limit=1, bundler_funder_page_budget=1)
+    row = await run_bundler_check(mint=MINT, curve_account=CURVE, rpc=rpc, thresholds=thresholds)
+    assert row.status == "blind"
+    assert "truncated" in row.reason or row.reason

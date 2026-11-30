@@ -5,13 +5,14 @@ the 206-byte tail has one, otherwise from the oldest signature on the
 bonding curve. Buyers are wallets with a pump ``TradeEvent`` buy in that
 slot through the next two slots. Two buyers cluster when they bought in
 the same slot or were funded with SOL by the same wallet in that window.
-The figure is their current token balance over supply.
+The scored figure is tokens bought by the largest cluster over supply.
+Still-held percent is reported and does not decide.
 
-``bundler_warn_supply_pct`` (10) warns and ``bundler_fail_supply_pct`` (20)
-fails. A missing slot, a short page cap, a failed block, or a balance that
-cannot be read is BLIND. A FAIL or WARN already proven by the buyers in
-hand is kept when the read is truncated. This module never sends a
-transaction and never handles a key.
+``bundler_warn_supply_pct`` (10) warns and does not cap the verdict.
+``bundler_fail_supply_pct`` (20) fails and caps CLEAR at CONDITIONAL.
+A missing slot, a buyer cap, a funder lookback that is not exhausted,
+truncated logs, or a failed block is BLIND, never PASS. This module
+never sends a transaction and never handles a key.
 """
 
 from __future__ import annotations
@@ -31,10 +32,7 @@ _SYSTEM = "11111111111111111111111111111111"
 _PAGE = 1000
 _MAX_SIG_PAGES = 4
 _SLOT_SPAN = 2
-_MAX_TX = 24
-_MAX_FUNDING = 16
-_MAX_BALANCES = 8
-_FUNDER_LOOKBACK = 8
+_MAX_BALANCES = 64
 _FUNDER_SLOT_GAP = 25
 _PROGRAM_DATA = "Program data: "
 _WEIGHT = Decimal(0)
@@ -235,6 +233,22 @@ async def _load_tx(rpc: RpcClient, signature: str) -> dict[str, Any] | None:
         return None
     if isinstance(result, dict):
         return result
+    return None
+
+
+def _log_gap(tx: dict[str, Any]) -> str | None:
+    """A truncated or missing log stream. Empty inner instructions are complete."""
+    meta = tx.get("meta")
+    if not isinstance(meta, dict):
+        return "transaction meta missing"
+    if "innerInstructions" not in meta:
+        return "inner instructions missing"
+    logs = meta.get("logMessages")
+    if not isinstance(logs, list):
+        return "transaction logs missing"
+    for line in logs:
+        if isinstance(line, str) and "Log truncated" in line:
+            return "logs truncated"
     return None
 
 
@@ -465,7 +479,9 @@ def _status_row(
     )
 
 
-async def _read_early(rpc: RpcClient, mint: str, curve_account: str) -> _Early:
+async def _read_early(  # noqa: C901
+    rpc: RpcClient, mint: str, curve_account: str, thresholds: SafetyThresholds
+) -> _Early:
     slot = await _creation_slot(rpc, curve_account)
     if slot is None:
         return _Early([], {}, True, "creation slot was not reached; bundler read is incomplete")
@@ -474,17 +490,21 @@ async def _read_early(rpc: RpcClient, mint: str, curve_account: str) -> _Early:
         return _Early([], {}, True, reason)
     wanted = {mint, curve_account}
     signatures = _candidate_signatures(txs, wanted)
-    incomplete = len(signatures) > _MAX_TX
+    cap = max(1, int(thresholds.bundler_buyer_cap))
+    incomplete = len(signatures) > cap
+    cap_reason = f"early-buyer cap {cap} hit; {len(signatures)} transactions in the window"
     buyers: list[_Buyer] = []
     funder_of: dict[str, str] = {}
     undecodable = 0
-    loaded = 0
-    for signature in signatures:
-        if loaded >= _MAX_TX:
-            break
-        loaded += 1
+    log_gap = ""
+    for signature in signatures[:cap]:
         tx = await _load_tx(rpc, signature)
         if tx is None:
+            incomplete = True
+            continue
+        gap = _log_gap(tx)
+        if gap is not None:
+            log_gap = gap
             incomplete = True
             continue
         if _failed(tx):
@@ -496,13 +516,16 @@ async def _read_early(rpc: RpcClient, mint: str, curve_account: str) -> _Early:
         buyers.extend(found)
         undecodable += bad
         funder_of.update(_funders(tx, {buyer.wallet for buyer in found}))
-    failed_hop = await _prior_funders(rpc, buyers, funder_of)
+    failed_hop = await _prior_funders(rpc, buyers, funder_of, thresholds)
     if failed_hop:
         incomplete = True
-    reason = ""
     if undecodable:
         reason = f"undecodable program events={undecodable}"
         incomplete = True
+    elif log_gap:
+        reason = log_gap
+    elif incomplete and len(signatures) > cap:
+        reason = cap_reason
     return _Early(buyers, funder_of, incomplete, reason, undecodable)
 
 
@@ -511,27 +534,43 @@ def _buy_slot(buyers: list[_Buyer], wallet: str) -> int:
     return min(slots) if slots else 0
 
 
-async def _prior_funders(rpc: RpcClient, buyers: list[_Buyer], funder_of: dict[str, str]) -> bool:
-    """Fill funders from transfers shortly before the buy. True when a read failed."""
-    wallets = list(dict.fromkeys(buyer.wallet for buyer in buyers if buyer.wallet not in funder_of))
-    failed = False
-    for wallet in wallets[:_MAX_BALANCES]:
-        buy_slot = _buy_slot(buyers, wallet)
-        try:
-            sigs = await rpc.call(
-                "getSignaturesForAddress",
-                [wallet, {"limit": _FUNDER_LOOKBACK, "commitment": "confirmed"}],
-                retry_rpc_errors=True,
-            )
-        except RpcError:
-            failed = True
-            continue
-        if not isinstance(sigs, list):
-            failed = True
-            continue
-        looked = 0
+async def _signature_page(
+    rpc: RpcClient, wallet: str, *, limit: int, before: str | None
+) -> list[object] | None:
+    options: dict[str, object] = {"limit": limit, "commitment": "confirmed"}
+    if before is not None:
+        options["before"] = before
+    try:
+        sigs = await rpc.call(
+            "getSignaturesForAddress",
+            [wallet, options],
+            retry_rpc_errors=True,
+        )
+    except RpcError:
+        return None
+    if not isinstance(sigs, list):
+        return None
+    return sigs
+
+
+async def _one_funder(  # noqa: C901
+    rpc: RpcClient,
+    buyers: list[_Buyer],
+    wallet: str,
+    funder_of: dict[str, str],
+    *,
+    page_limit: int,
+    page_budget: int,
+) -> bool:
+    """True when this wallet's lookback did not reach the end of the window."""
+    buy_slot = _buy_slot(buyers, wallet)
+    before: str | None = None
+    for _page in range(page_budget):
+        sigs = await _signature_page(rpc, wallet, limit=page_limit, before=before)
+        if sigs is None:
+            return True
         for entry in sigs:
-            if looked >= 3 or wallet in funder_of:
+            if wallet in funder_of:
                 break
             if not isinstance(entry, dict):
                 continue
@@ -545,15 +584,43 @@ async def _prior_funders(rpc: RpcClient, buyers: list[_Buyer], funder_of: dict[s
                 or buy_slot - slot > _FUNDER_SLOT_GAP
             ):
                 continue
-            looked += 1
             tx = await _load_tx(rpc, signature)
             if tx is None:
-                failed = True
-                continue
+                return True
             found = _funders(tx, {wallet})
             if wallet in found:
                 funder_of[wallet] = found[wallet]
-    return failed
+        if len(sigs) < page_limit:
+            return False
+        last = sigs[-1].get("signature") if isinstance(sigs[-1], dict) else None
+        if not isinstance(last, str) or last == before:
+            return True
+        before = last
+    return True
+
+
+async def _prior_funders(
+    rpc: RpcClient,
+    buyers: list[_Buyer],
+    funder_of: dict[str, str],
+    thresholds: SafetyThresholds,
+) -> bool:
+    """Fill funders for every early buyer. True when any lookback is unfinished."""
+    wallets = list(dict.fromkeys(buyer.wallet for buyer in buyers if buyer.wallet not in funder_of))
+    page_limit = max(1, int(thresholds.bundler_funder_page_limit))
+    page_budget = max(1, int(thresholds.bundler_funder_page_budget))
+    for wallet in wallets:
+        unfinished = await _one_funder(
+            rpc,
+            buyers,
+            wallet,
+            funder_of,
+            page_limit=page_limit,
+            page_budget=page_budget,
+        )
+        if unfinished:
+            return True
+    return False
 
 
 async def run_bundler_check(
@@ -564,7 +631,7 @@ async def run_bundler_check(
     thresholds: SafetyThresholds,
 ) -> CheckResult:
     """Score the largest early-buyer cluster by tokens bought. Incomplete data is BLIND."""
-    early = await _read_early(rpc, mint, curve_account)
+    early = await _read_early(rpc, mint, curve_account, thresholds)
     if early.undecodable:
         detail = early.reason or f"undecodable program events={early.undecodable}"
         return _blind(detail, thresholds)

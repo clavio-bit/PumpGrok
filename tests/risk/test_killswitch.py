@@ -33,6 +33,7 @@ from pumpgrok.risk.killswitch import (
     killswitch_file,
     parse_kill_line,
 )
+from pumpgrok.risk.session_kills import append_session_kill
 from pumpgrok.tools.risk.halt_status import (
     HaltStatusIn,
     build_halt_status_tool,
@@ -363,6 +364,27 @@ def test_kill_verdict_blocks_mint_for_all_seats(tmp_path: Path) -> None:
         assert other.passed is True
         manual = engine.check(_sell(clock, ids), seat="bot-06-exit", exit_reason="rug_alert")
         assert manual.passed is True
+    finally:
+        store.close()
+
+
+def test_session_kill_file_blocks_the_mint_and_a_bad_file_blocks_buys(tmp_path: Path) -> None:
+    clock = FixtureClock(start=START)
+    store = _store(tmp_path)
+    ids = IdFactory(clock, random.Random(7))
+    path = tmp_path / "kills.jsonl"
+    try:
+        append_session_kill(path, MINT_A, "session rug")
+        engine = _engine(store, clock, session_kill_path=path)
+        decision = engine.check(_buy(clock, ids), seat="bot-04-sniper")
+        assert decision.passed is False
+        assert decision.reason == "breaker_open"
+        other = engine.check(_buy(clock, ids, MINT_B), seat="bot-04-sniper")
+        assert other.passed is True
+        path.write_text("not-json\n", encoding="utf-8")
+        blocked = engine.check(_buy(clock, ids, MINT_B), seat="bot-04-sniper")
+        assert blocked.passed is False
+        assert blocked.reason == "breaker_open"
     finally:
         store.close()
 

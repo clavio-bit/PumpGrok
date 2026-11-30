@@ -32,7 +32,9 @@ def test_threshold_defaults_match_review_values() -> None:
     assert thresholds.deployer_fail_rugs == 1.0
     assert thresholds.bundler_warn_supply_pct == 10.0
     assert thresholds.bundler_fail_supply_pct == 20.0
-    assert len(SafetyThresholds.model_fields) == 17
+    assert thresholds.bundler_buyer_cap == 64.0
+    assert thresholds.deployer_index_page_budget == 4.0
+    assert len(SafetyThresholds.model_fields) == 22
 
 
 def test_settings_carries_safety_section() -> None:

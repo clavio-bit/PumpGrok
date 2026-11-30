@@ -31,6 +31,11 @@ from pumpgrok.core.tool import Tool, ToolInput, ToolOutput, ToolSpec, tool
 from pumpgrok.tools._common import J5, SOLANA_RPC_SOURCE, MintStr, meta_now
 from pumpgrok.tools.onchain.curve_accounts import bonding_curve_address
 from pumpgrok.tools.onchain.curve_layout import CurveDecodeError, decode_curve_account_base64
+from pumpgrok.tools.onchain.helius_creates import (
+    CreateIndexConfig,
+    CreateIndexResult,
+    read_pump_creates,
+)
 from pumpgrok.tools.onchain.pump_events import CreateEvent, EventDecodeError, decode_program_data
 from pumpgrok.tools.onchain.pumpswap_pda import PUMP_PROGRAM, PdaError, pubkey_bytes
 from pumpgrok.tools.onchain.rpc import RpcClient, RpcError
@@ -742,6 +747,76 @@ def _positive(value: int, default: int) -> int:
     return value
 
 
+def _index_flags(result: CreateIndexResult) -> tuple[bool, int, int]:
+    """Truncated, rpc_errors, unparsed. An API or JSON failure is an rpc error."""
+    errors = 1 if result.api_error or result.malformed else 0
+    truncated = result.truncated or result.api_error or result.malformed
+    return truncated, errors, result.unparsed
+
+
+async def _history_from_index(
+    inp: DeployerHistoryIn,
+    rpc: RpcClient,
+    index: CreateIndexConfig,
+    *,
+    fail_launches: int,
+    fail_window_days: int,
+    fail_rugs: int,
+    tx_limit: int,
+) -> dict[str, Any]:
+    """Indexed creates. An error or a short budget is BLIND unless FAIL is already proven."""
+    until = await _until_slot(rpc, inp.until_slot)
+    window = _window_start(until, inp.lookback_days)
+    fail_start = _window_start(until, fail_window_days)
+    indexed = await read_pump_creates(rpc.http, index, inp.creator)
+    truncated, errors, unparsed = _index_flags(indexed)
+    in_window = [item for item in indexed.creates if window <= item.slot <= until]
+    scan = _Scan(
+        launches=[],
+        truncated=truncated,
+        undetermined=errors > 0 or unparsed > 0,
+        inspected=len(in_window),
+        rugs=0,
+        until_slot=until,
+        window_start=window,
+        fail_start=fail_start,
+        stopped_early=False,
+        rpc_errors=errors,
+        unparsed_creates=unparsed,
+        subject_unreadable=False,
+    )
+    proven = False
+    if errors:
+        for item in in_window:
+            if _known(scan.launches, item.mint):
+                continue
+            scan.launches.append(_Launch(item.mint, item.signature, item.slot, item.block_time))
+        proven = _decided(scan, fail_launches, fail_rugs)
+    else:
+        for item in in_window:
+            decided = await _confirm_mint(
+                scan,
+                rpc,
+                inp.creator,
+                mint=item.mint,
+                signature=item.signature,
+                slot=item.slot,
+                block_time=item.block_time,
+                fail_launches=fail_launches,
+                fail_rugs=fail_rugs,
+            )
+            if decided:
+                proven = True
+                break
+    if inp.subject_mint is not None:
+        await _seed_subject(scan, rpc, inp.creator, inp.subject_mint)
+    if not proven and (errors > 0 or unparsed > 0 or truncated):
+        scan.truncated = True
+        scan.undetermined = True
+    out = _payload(inp, rpc, scan, fail_rugs=fail_rugs, tx_limit=tx_limit)
+    return DeployerHistoryOut.model_validate(out).model_dump()
+
+
 async def run_deployer_history(
     inp: DeployerHistoryIn,
     rpc: RpcClient,
@@ -749,18 +824,32 @@ async def run_deployer_history(
     fail_launches: int = _DEFAULT_FAIL_LAUNCHES,
     fail_window_days: int = _DEFAULT_FAIL_WINDOW_DAYS,
     fail_rugs: int = _DEFAULT_FAIL_RUGS,
+    index: CreateIndexConfig | None = None,
 ) -> dict[str, Any]:
-    """Count confirmed pump.fun creates in the slot window."""
-    until = await _until_slot(rpc, inp.until_slot)
+    """Count confirmed pump.fun creates. A configured index is preferred over the RPC scan."""
+    launches = _positive(fail_launches, _DEFAULT_FAIL_LAUNCHES)
+    window_days = _positive(fail_window_days, _DEFAULT_FAIL_WINDOW_DAYS)
+    rugs = _positive(fail_rugs, _DEFAULT_FAIL_RUGS)
     tx_limit = inp.max_transactions if inp.max_transactions is not None else _MAX_TX
+    if index is not None and index.api_key.get_secret_value():
+        return await _history_from_index(
+            inp,
+            rpc,
+            index,
+            fail_launches=launches,
+            fail_window_days=window_days,
+            fail_rugs=rugs,
+            tx_limit=tx_limit,
+        )
+    until = await _until_slot(rpc, inp.until_slot)
     scan = await _scan(
         rpc,
         inp.creator,
         until_slot=until,
         lookback_days=inp.lookback_days,
-        fail_window_days=_positive(fail_window_days, _DEFAULT_FAIL_WINDOW_DAYS),
-        fail_launches=_positive(fail_launches, _DEFAULT_FAIL_LAUNCHES),
-        fail_rugs=_positive(fail_rugs, _DEFAULT_FAIL_RUGS),
+        fail_window_days=window_days,
+        fail_launches=launches,
+        fail_rugs=rugs,
         tx_limit=tx_limit,
     )
     if inp.subject_mint is not None:
@@ -769,7 +858,7 @@ async def run_deployer_history(
         inp,
         rpc,
         scan,
-        fail_rugs=_positive(fail_rugs, _DEFAULT_FAIL_RUGS),
+        fail_rugs=rugs,
         tx_limit=tx_limit,
     )
     return DeployerHistoryOut.model_validate(out).model_dump()

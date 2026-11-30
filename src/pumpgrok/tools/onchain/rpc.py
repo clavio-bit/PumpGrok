@@ -244,6 +244,27 @@ class RpcClient:
         finally:
             _CALL_BUDGET.reset(token)
 
+    @property
+    def http(self) -> httpx.AsyncClient:
+        """The injected client. Callers must not log request URLs."""
+        return self._client
+
+    def api_key_for(self, base_url: str) -> SecretStr | None:
+        """The paid key when ``base_url`` may receive it. None keeps the RPC fallback.
+
+        An empty host allow-list means the key is for the configured enhanced
+        origin. A non-empty list must name that host. The returned secret is
+        not for logs.
+        """
+        if not self._api_key.get_secret_value():
+            return None
+        host = urlsplit(base_url).hostname
+        if host is None:
+            return None
+        if self._api_key_hosts and host.lower() not in self._api_key_hosts:
+            return None
+        return self._api_key
+
     def report_http_posts(self) -> int:
         """Posts made inside the current ``request_budget``, excluding cache hits."""
         budget = _CALL_BUDGET.get()
