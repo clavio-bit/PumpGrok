@@ -763,12 +763,18 @@ async def _history_from_index(
     fail_window_days: int,
     fail_rugs: int,
     tx_limit: int,
-) -> dict[str, Any]:
-    """Indexed creates. An error or a short budget is BLIND unless FAIL is already proven."""
+) -> dict[str, Any] | None:
+    """Indexed creates, or None when the endpoint rejected header auth.
+
+    An error, a short budget, or an index that missed the subject CREATE is
+    BLIND unless a FAIL threshold is already proven.
+    """
     until = await _until_slot(rpc, inp.until_slot)
     window = _window_start(until, inp.lookback_days)
     fail_start = _window_start(until, fail_window_days)
     indexed = await read_pump_creates(rpc.http, index, inp.creator)
+    if indexed.auth_rejected:
+        return None
     truncated, errors, unparsed = _index_flags(indexed)
     in_window = [item for item in indexed.creates if window <= item.slot <= until]
     scan = _Scan(
@@ -808,9 +814,17 @@ async def _history_from_index(
             if decided:
                 proven = True
                 break
-    if inp.subject_mint is not None:
+    # An index that never saw this mint's CREATE did not finish the history.
+    # Seeding the subject from the curve would turn that miss into a one-launch PASS.
+    missed_subject = inp.subject_mint is not None and not any(
+        item.mint == inp.subject_mint for item in indexed.creates
+    )
+    if missed_subject and not proven:
+        scan.subject_unreadable = True
+        scan.undetermined = True
+    elif inp.subject_mint is not None:
         await _seed_subject(scan, rpc, inp.creator, inp.subject_mint)
-    if not proven and (errors > 0 or unparsed > 0 or truncated):
+    if not proven and (errors > 0 or unparsed > 0 or truncated or missed_subject):
         scan.truncated = True
         scan.undetermined = True
     out = _payload(inp, rpc, scan, fail_rugs=fail_rugs, tx_limit=tx_limit)
@@ -832,7 +846,7 @@ async def run_deployer_history(
     rugs = _positive(fail_rugs, _DEFAULT_FAIL_RUGS)
     tx_limit = inp.max_transactions if inp.max_transactions is not None else _MAX_TX
     if index is not None and index.api_key.get_secret_value():
-        return await _history_from_index(
+        indexed = await _history_from_index(
             inp,
             rpc,
             index,
@@ -841,6 +855,8 @@ async def run_deployer_history(
             fail_rugs=rugs,
             tx_limit=tx_limit,
         )
+        if indexed is not None:
+            return indexed
     until = await _until_slot(rpc, inp.until_slot)
     scan = await _scan(
         rpc,

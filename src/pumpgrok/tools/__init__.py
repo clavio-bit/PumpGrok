@@ -36,6 +36,7 @@ from pumpgrok.replay.rng import make_rng
 from pumpgrok.risk.alert_channel import build_alert_channel
 from pumpgrok.risk.engine import RiskEngine
 from pumpgrok.risk.killswitch import InflightBarrier, killswitch_file
+from pumpgrok.risk.session_kills import session_kill_path
 from pumpgrok.tools.desk._memory import MemoryBank
 from pumpgrok.tools.desk.brief import build_brief_tool
 from pumpgrok.tools.desk.docs_search import build_docs_search_tool
@@ -365,6 +366,7 @@ def build_operator_registry(
     curves = _CachingPriceSource(price_source)
     budget = settings.risk
     ensure_paper_genesis(store, budget)
+    kill_registry = session_kill_path(settings.safety.session_kill_file)
     engine = RiskEngine(
         store=store,
         budget=budget,
@@ -382,7 +384,7 @@ def build_operator_registry(
         get_reserves=curves.last.get,
         usdc_sizing=True,
         sol_price_usdc=sol_price_usdc,
-        session_kill_path=settings.safety.session_kill_file,
+        session_kill_path=kill_registry,
     )
     # R62: a missing file is an empty healthy book; a corrupt file quarantines
     # to a degraded book, which refuses buys with reputation_degraded. The degraded marker
@@ -418,7 +420,7 @@ def build_operator_registry(
         store=store,
         clock=active_clock,
         deployer_index_base_url=settings.safety.deployer_index_base_url,
-        session_kill_file=settings.safety.session_kill_file,
+        session_kill_file=str(kill_registry),
         honeypot=HoneypotProbe(
             client=client,
             probe_lamports=intended_probe_lamports(

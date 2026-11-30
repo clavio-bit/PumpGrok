@@ -1,10 +1,18 @@
 """Creator-indexed pump.fun creates from the Helius enhanced-transaction API.
 
-Read-only. The key is the desk's ``rpc.api_key`` and is sent as the
-``api-key`` query parameter Helius requires. Nothing here logs the key, the
-request URL, or ``str(exc)`` from httpx. Page calls do not spend the JSON-RPC
-report budget. A missing key is not an error: the caller falls back to the
-creator signature scan.
+Read-only. The key is the desk's ``rpc.api_key`` and is sent only as the
+``X-Api-Key`` header. It is never a query parameter. Nothing here logs the
+key, a request URL, or ``str(exc)`` from httpx.
+
+Helius documents that header for enhanced transaction history on the Wallet
+API (``X-Api-Key``, https://www.helius.dev/docs/api-reference/wallet-api/history).
+The Enhanced Transactions FAQ only shows ``?api-key=``
+(https://www.helius.dev/docs/faqs/enhanced-transactions). This module does not
+use that query parameter. A 401 means the address endpoint rejected the
+header: ``auth_rejected`` is set and the caller uses the RPC creator scan.
+
+Page calls do not spend the JSON-RPC report budget. A missing key is not an
+error: the caller falls back to the creator signature scan.
 """
 
 from __future__ import annotations
@@ -17,6 +25,8 @@ from pydantic import SecretStr
 from pumpgrok.tools.onchain.rpc import _keep_urls_out_of_httpx_logs
 
 DEFAULT_INDEX_BASE = "https://mainnet.helius-rpc.com"
+# Same header the JSON-RPC client sends. HTTP header names are case-insensitive.
+HELIUS_API_KEY_HEADER = "X-Api-Key"
 _TYPE = "CREATE"
 _SOURCE = "PUMP_FUN"
 
@@ -58,6 +68,7 @@ class CreateIndexResult:
     malformed: bool
     unparsed: int
     pages: int
+    auth_rejected: bool = False
 
 
 def _mint_of(item: dict[str, object]) -> str | None:
@@ -97,9 +108,9 @@ def _one_create(item: object) -> IndexedCreate | None:
     return IndexedCreate(mint=mint, signature=signature, slot=slot, block_time=block_time)
 
 
-def _params(config: CreateIndexConfig, before: str | None, limit: int) -> dict[str, str]:
+def _params(before: str | None, limit: int) -> dict[str, str]:
+    """Query string. The key is not a parameter."""
     params = {
-        "api-key": config.api_key.get_secret_value(),
         "type": _TYPE,
         "source": _SOURCE,
         "limit": str(limit),
@@ -111,10 +122,16 @@ def _params(config: CreateIndexConfig, before: str | None, limit: int) -> dict[s
     return params
 
 
-async def _page(client: httpx.AsyncClient, url: str, params: dict[str, str]) -> tuple[int, object]:
+def _header(config: CreateIndexConfig) -> dict[str, str]:
+    return {HELIUS_API_KEY_HEADER: config.api_key.get_secret_value()}
+
+
+async def _page(
+    client: httpx.AsyncClient, url: str, params: dict[str, str], headers: dict[str, str]
+) -> tuple[int, object]:
     """HTTP status and a decoded body. Failures carry neither the URL nor the key."""
     try:
-        response = await client.get(url, params=params)
+        response = await client.get(url, params=params, headers=headers)
     except httpx.HTTPError:
         return 599, None
     status = response.status_code
@@ -126,7 +143,7 @@ async def _page(client: httpx.AsyncClient, url: str, params: dict[str, str]) -> 
         return status, None
 
 
-async def read_pump_creates(
+async def read_pump_creates(  # noqa: C901
     client: httpx.AsyncClient, config: CreateIndexConfig, creator: str
 ) -> CreateIndexResult:
     """Page CREATE rows for ``creator``. A full last page under the budget is truncated."""
@@ -142,7 +159,9 @@ async def read_pump_creates(
     budget = max(1, config.page_budget)
     while pages < budget:
         pages += 1
-        status, body = await _page(client, url, _params(config, before, limit))
+        status, body = await _page(client, url, _params(before, limit), _header(config))
+        if status == 401:
+            return CreateIndexResult((), False, False, False, 0, pages, True)
         if status == 429 or status >= 500 or status == 599:
             return CreateIndexResult(tuple(found), True, True, False, unparsed, pages)
         if status != 200 or not isinstance(body, list):

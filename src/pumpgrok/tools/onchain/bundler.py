@@ -590,6 +590,8 @@ async def _one_funder(  # noqa: C901
             found = _funders(tx, {wallet})
             if wallet in found:
                 funder_of[wallet] = found[wallet]
+        if wallet in funder_of:
+            return False
         if len(sigs) < page_limit:
             return False
         last = sigs[-1].get("signature") if isinstance(sigs[-1], dict) else None

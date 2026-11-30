@@ -52,6 +52,7 @@ from pumpgrok.replay.rng import make_rng
 from pumpgrok.replay.runner import format_trade
 from pumpgrok.risk.engine import RiskEngine
 from pumpgrok.risk.killswitch import ClearRefused, KillSwitch, killswitch_file
+from pumpgrok.risk.session_kills import session_kill_path
 from pumpgrok.supervisor.scheduler import run_once_replay, serve_replay
 from pumpgrok.tools import ensure_paper_genesis
 from pumpgrok.upgrade.params import ParamSet
@@ -236,6 +237,7 @@ def _halt_clear(by: str, reason: str, settings: Settings) -> int:
             ids=IdFactory(clock, make_rng(settings.replay.seed)),
             clock=clock,
             limits=settings.limits,
+            session_kill_path=session_kill_path(settings.safety.session_kill_file),
         )
         approval = ApprovalRecord(
             id=_mint_approval_id(),

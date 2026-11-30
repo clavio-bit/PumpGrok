@@ -1,8 +1,9 @@
 """Append-only session KILL registry. The engine only reads it.
 
 One JSON object per line: ``{"mint": "...", "reason": "..."}``. A later line
-cannot remove an earlier mint. A missing file is an empty registry. A
-malformed line or an unreadable file is an error, and the caller stays KILL.
+cannot remove an earlier mint. The path is absolute and anchored at the repo
+root, never the process cwd. A missing, unreadable, or malformed file is an
+error, and the caller KILLs every mint.
 """
 
 from __future__ import annotations
@@ -11,29 +12,41 @@ import json
 import os
 from pathlib import Path
 
-DEFAULT_SESSION_KILL_FILE = Path("var/desk/session_kills.jsonl")
+# src/pumpgrok/risk/session_kills.py -> repo root is parents[3].
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_SESSION_KILL_FILE = _REPO_ROOT / "var" / "desk" / "session_kills.jsonl"
 
 
 class SessionKillFileError(Exception):
     """The registry cannot be trusted. Carries no file text."""
 
 
+def repo_root() -> Path:
+    """Directory that contains ``pyproject.toml``. Not the process cwd."""
+    return _REPO_ROOT
+
+
 def session_kill_path(explicit: Path | str | None = None) -> Path:
-    """Explicit path, else ``PUMPGROK_SESSION_KILLS`` or ``PUMPGROK_SAFETY__SESSION_KILL_FILE``."""
+    """Absolute registry path. Relative values are anchored at the repo root."""
+    chosen = DEFAULT_SESSION_KILL_FILE
     if explicit is not None and str(explicit).strip():
-        return Path(explicit)
-    for name in ("PUMPGROK_SESSION_KILLS", "PUMPGROK_SAFETY__SESSION_KILL_FILE"):
-        raw = os.environ.get(name, "").strip()
-        if raw:
-            return Path(raw)
-    return DEFAULT_SESSION_KILL_FILE
+        chosen = Path(explicit)
+    else:
+        for name in ("PUMPGROK_SESSION_KILLS", "PUMPGROK_SAFETY__SESSION_KILL_FILE"):
+            text = os.environ.get(name, "").strip()
+            if text:
+                chosen = Path(text)
+                break
+    if not chosen.is_absolute():
+        chosen = _REPO_ROOT / chosen
+    return chosen.resolve()
 
 
 def read_session_kills(path: Path | str | None = None) -> dict[str, str]:
-    """Mint to the first reason recorded for it. Missing file is empty."""
+    """Mint to the first reason recorded for it. A missing file is an error."""
     file = session_kill_path(path)
-    if not file.exists():
-        return {}
+    if not file.is_file():
+        raise SessionKillFileError("session kill registry missing")
     try:
         text = file.read_text(encoding="utf-8")
     except OSError as exc:
