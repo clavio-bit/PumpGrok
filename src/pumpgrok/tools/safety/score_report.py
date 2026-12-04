@@ -45,6 +45,12 @@ from pumpgrok.tools.onchain.authorities_tool import AuthoritiesIn, run_authoriti
 from pumpgrok.tools.onchain.bundler import run_bundler_check
 from pumpgrok.tools.onchain.curve_layout import CurveDecodeError, decode_curve_account_base64
 from pumpgrok.tools.onchain.deployer_history import DeployerHistoryIn, run_deployer_history
+from pumpgrok.tools.onchain.fee_creator import (
+    FEE_PROGRAM_FLAG,
+    PUMP_FEES_PROGRAM_ID,
+    creator_kind,
+    resolve_launcher,
+)
 from pumpgrok.tools.onchain.helius_creates import DEFAULT_INDEX_BASE, CreateIndexConfig
 from pumpgrok.tools.onchain.holder_exclusions import run_concentration
 from pumpgrok.tools.onchain.lp_status import LpStatusIn, run_lp_status
@@ -123,6 +129,7 @@ class ScoreReportOut(ToolOutput):
     advisory_blind_checks: list[str] = Field(default_factory=list)
     failed_required_checks: list[str] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
+    creator_flag: str | None = None
     thresholds_used: dict[str, float] = Field(default_factory=dict)
 
 
@@ -328,6 +335,10 @@ async def _read_all(
     intended_lamports: int,
     thresholds: SafetyThresholds,
     index_base_url: str,
+    mode: str,
+    program_id: str,
+    sig_page_limit: int,
+    sig_page_budget: int,
 ) -> _Readings:
     """Run only the readers the runnable checks need, in the fixed reader order."""
     needed: set[str] = set(runnable)
@@ -355,7 +366,17 @@ async def _read_all(
     )
     creator = await _resolve_creator(inp, rpc, lp) if "deployer_history" in needed else inp.creator
     dep = (
-        await _deployer_reading(inp, rpc, thresholds, creator, index_base_url=index_base_url)
+        await _deployer_reading(
+            inp,
+            rpc,
+            thresholds,
+            creator,
+            index_base_url=index_base_url,
+            mode=mode,
+            program_id=program_id,
+            sig_page_limit=sig_page_limit,
+            sig_page_budget=sig_page_budget,
+        )
         if "deployer_history" in needed and creator is not None
         else None
     )
@@ -376,7 +397,13 @@ async def _read_all(
     return _Readings(auth=auth, lp=lp, meta=meta, top=top, dep=dep, liq=liq, creator=creator)
 
 
-_STATUS_RANK = {"fail": 3, "blind": 2, "warn": 1, "pass": 0}
+_STATUS_RANK = {
+    "fail": 3,
+    "blind": 2,
+    "fee_program_unresolved": 2,
+    "warn": 1,
+    "pass": 0,
+}
 
 
 def _history_unreadable() -> dict[str, Any]:
@@ -451,6 +478,19 @@ def creator_wallets(*wallets: str | None) -> list[str]:
     return found
 
 
+def _owner_history(owner: str, *, unresolved: str | None = None) -> dict[str, Any]:
+    row = _history_unreadable()
+    row["creator_owner"] = owner
+    row["tokens_seen"] = 0
+    row["rugs"] = 0
+    row["fail_window_launches"] = 0
+    if unresolved is not None:
+        row["fee_program_unresolved"] = True
+        row["unresolved_reason"] = unresolved
+        row["creator_flag"] = FEE_PROGRAM_FLAG
+    return row
+
+
 async def _deployer_reading(
     inp: ScoreReportIn,
     rpc: RpcClient,
@@ -458,6 +498,10 @@ async def _deployer_reading(
     creator: str,
     *,
     index_base_url: str,
+    mode: str,
+    program_id: str,
+    sig_page_limit: int,
+    sig_page_budget: int,
 ) -> dict[str, Any]:
     """Scan the curve creator, and a different tax-exempt creator, keep the worst."""
     state = await _curve_state(rpc, inp.curve_account)
@@ -465,6 +509,27 @@ async def _deployer_reading(
     exempt = _exempt_creator(state) if state is not None else None
     primary = curve_creator or creator
     index = _index_config(rpc, thresholds, index_base_url)
+    if mode == "paper":
+        kind = await creator_kind(rpc, primary, program_id)
+        if kind == "unreadable":
+            return _owner_history("unreadable")
+        if kind == "other":
+            return _owner_history("other")
+        if kind == "fees":
+            found = await resolve_launcher(
+                rpc,
+                inp.mint,
+                program_id=program_id,
+                index=index,
+                page_limit=sig_page_limit,
+                page_budget=sig_page_budget,
+                fail_launches=int(thresholds.deployer_fail_launches),
+                fail_window_days=int(thresholds.deployer_fail_window_days),
+                fail_rugs=int(thresholds.deployer_fail_rugs),
+            )
+            if not found.resolved or found.history is None:
+                return _owner_history("fees", unresolved=found.reason)
+            return found.history
     wallets = creator_wallets(primary, creator, exempt)
     parts: list[dict[str, Any]] = []
     for wallet in wallets:
@@ -831,6 +896,46 @@ async def _append_honeypot(
     )
 
 
+_FEE_GATES = (
+    "mint_authority",
+    "freeze_authority",
+    "transfer_tax",
+    "token2022_extensions",
+    "honeypot",
+    "liquidity_depth",
+    "top10_concentration",
+    "bundler_cluster",
+)
+
+
+def _apply_fee_program(
+    verdict: Literal["CLEAR", "CONDITIONAL", "KILL"],
+    rows: list[CheckResult],
+    mint: str,
+    path: str | None,
+    mode: str,
+) -> Literal["CLEAR", "CONDITIONAL", "KILL"]:
+    """Unresolved fee-program creators are never CLEAR. Paper only.
+
+    CONDITIONAL requires every gate to be a strict pass and a readable kill
+    registry that does not name ``mint``. One exception: this does not stack
+    with the bundler BLIND cap.
+    """
+    if mode != "paper" or _status(rows, "deployer_history") != "fee_program_unresolved":
+        return verdict
+    try:
+        kills = read_session_kills(path)
+    except SessionKillFileError:
+        return "KILL"
+    if mint in kills:
+        return "KILL"
+    if any(_status(rows, check_id) != "pass" for check_id in _FEE_GATES):
+        return "KILL"
+    if verdict == "KILL":
+        return "KILL"
+    return "CONDITIONAL"
+
+
 def _apply_session_kill(
     verdict: Literal["CLEAR", "CONDITIONAL", "KILL"],
     mint: str,
@@ -854,6 +959,10 @@ async def run_score_report(
     honeypot: HoneypotProbe | None = None,
     deployer_index_base_url: str = DEFAULT_INDEX_BASE,
     session_kill_file: str | None = None,
+    mode: Literal["paper", "live"] = "paper",
+    pump_fees_program_id: str = PUMP_FEES_PROGRAM_ID,
+    fee_program_sig_page_limit: int = 1000,
+    fee_program_sig_page_budget: int = 4,
 ) -> dict[str, Any]:
     """Compose the readers and return a validated ``ScoreReportOut`` payload."""
     active = resolve_thresholds(inp.thresholds, thresholds)
@@ -873,6 +982,10 @@ async def run_score_report(
             intended_lamports=intended,
             thresholds=active,
             index_base_url=deployer_index_base_url,
+            mode=mode,
+            program_id=pump_fees_program_id,
+            sig_page_limit=fee_program_sig_page_limit,
+            sig_page_budget=fee_program_sig_page_budget,
         )
         rows = _reader_rows(
             inp, runnable, readings, active, evidence, clock=rpc.clock, intended_lamports=intended
@@ -890,6 +1003,15 @@ async def run_score_report(
         )
         await _append_bundler(inp, wanted, rows, evidence, rpc=rpc, thresholds=active)
     rows.extend(_advisory_rows(wanted, evidence, rpc.clock))
+    creator_flag = None
+    if readings.dep is not None and isinstance(readings.dep.get("creator_flag"), str):
+        creator_flag = readings.dep["creator_flag"]
+        rows = [
+            row.model_copy(update={"reason": f"{row.reason}; {creator_flag}"})
+            if row.id == "deployer_history" and creator_flag not in row.reason
+            else row
+            for row in rows
+        ]
 
     score = _score(rows)
     top = readings.top
@@ -900,15 +1022,20 @@ async def run_score_report(
     blind_required, advisory_blind_checks, failed_required = _kill_facts(
         rows, advisory_active=advisory_active
     )
-    verdict = _apply_session_kill(
-        _apply_paper_caps(
-            _verdict(score, hard_veto or bool(blind_required) or bool(failed_required), active),
-            rows,
+    verdict = _apply_fee_program(
+        _apply_session_kill(
+            _apply_paper_caps(
+                _verdict(score, hard_veto or bool(blind_required) or bool(failed_required), active),
+                rows,
+            ),
+            inp.mint,
+            session_kill_file,
         ),
+        rows,
         inp.mint,
         session_kill_file,
+        mode,
     )
-
     out = {
         "score": int(score),
         "verdict_recommendation": verdict,
@@ -919,6 +1046,7 @@ async def run_score_report(
         "failed_required_checks": failed_required,
         "evidence": [e.model_dump() for e in evidence],
         "thresholds_used": {k: float(getattr(active, k)) for k in _KNOWN_THRESHOLD_KEYS},
+        "creator_flag": creator_flag,
         "meta": meta_now(
             SOLANA_RPC_SOURCE,
             inp.correlation_id or (str(a) if (a := ambient_correlation()) else None),
@@ -935,6 +1063,10 @@ def build_score_report_tool(
     honeypot: HoneypotProbe | None = None,
     deployer_index_base_url: str = DEFAULT_INDEX_BASE,
     session_kill_file: str | None = None,
+    mode: Literal["paper", "live"] = "paper",
+    pump_fees_program_id: str = PUMP_FEES_PROGRAM_ID,
+    fee_program_sig_page_limit: int = 1000,
+    fee_program_sig_page_budget: int = 4,
 ) -> Tool:
     """Bind ``safety.score_report`` to one injected RPC client and thresholds."""
 
@@ -947,6 +1079,10 @@ def build_score_report_tool(
             honeypot=honeypot,
             deployer_index_base_url=deployer_index_base_url,
             session_kill_file=session_kill_file,
+            mode=mode,
+            pump_fees_program_id=pump_fees_program_id,
+            fee_program_sig_page_limit=fee_program_sig_page_limit,
+            fee_program_sig_page_budget=fee_program_sig_page_budget,
         )
 
     return _score_report

@@ -107,6 +107,16 @@ def _handler(  # noqa: C901
                         },
                     },
                 }
+            elif params[0] in {CREATOR, "11111111111111111111111111111111"}:
+                result = {
+                    "context": {"slot": 7},
+                    "value": {
+                        "data": ["", "base64"],
+                        "executable": False,
+                        "lamports": 0,
+                        "owner": "11111111111111111111111111111111",
+                    },
+                }
             else:
                 result = {
                     "context": {"slot": 7},

@@ -48,6 +48,7 @@ class OrderRequest(BaseModel):
     quote_id: str | None = None
     exit_reason: ExitRuleReason | None = None
     correlation_id: str
+    fee_program_unresolved: bool = False
 
     @model_validator(mode="after")
     def _size_matches_side(self) -> Self:

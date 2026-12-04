@@ -113,6 +113,11 @@ class SafetySettings(BaseModel):
     deployer_index_base_url: str = "https://mainnet.helius-rpc.com"
     # Append-only mint kills. The engine reads this and never rewrites it.
     session_kill_file: str = "var/desk/session_kills.jsonl"
+    # pump-fun/pump-public-docs idl/pump_fees.json ``address``.
+    pump_fees_program_id: str = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+    # Pages of getSignaturesForAddress while walking to the mint's oldest signature.
+    fee_program_sig_page_limit: int = Field(default=1000, ge=1, le=1000)
+    fee_program_sig_page_budget: int = Field(default=4, ge=1, le=20)
     honeypot_probe_sol: Decimal | None = Field(
         default=None,
         description=(

@@ -190,6 +190,10 @@ def build_gateway_registry(  # noqa: PLR0913 - keyword-only wiring inputs, one c
             rpc,
             settings.safety.thresholds,
             session_kill_file=str(kill_registry),
+            mode="paper",
+            pump_fees_program_id=settings.safety.pump_fees_program_id,
+            fee_program_sig_page_limit=settings.safety.fee_program_sig_page_limit,
+            fee_program_sig_page_budget=settings.safety.fee_program_sig_page_budget,
         )
     )
     reg.register(build_quote_tool(adapter, active_clock))

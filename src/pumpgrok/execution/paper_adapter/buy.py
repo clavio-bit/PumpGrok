@@ -531,6 +531,8 @@ class _BuyMixin:
                 slipped=slipped,
             )
         ]
+        if request.fee_program_unresolved:
+            rows.append(self._fee_program_note(request, order_id, ledger_source, correlation_id))
         if not had_position:
             rows.append(
                 self._buy_position_row(
@@ -545,6 +547,24 @@ class _BuyMixin:
                 )
             )
         return rows
+
+    def _fee_program_note(
+        self, request: OrderRequest, order_id: str, ledger_source: str, correlation_id: str
+    ) -> dict[str, Any]:
+        return {
+            "ts_utc": self._now_ts(),
+            "source": ledger_source,
+            "correlation_id": correlation_id,
+            "idempotency_key": f"fee-program|{order_id}",
+            "type": "JournalNote",
+            "payload": {
+                "source": ledger_source,
+                "seat": "bot-02-risk",
+                "note_kind": "note",
+                "text": f"creator = fee program mint={request.mint}",
+                "refs": [request.mint],
+            },
+        }
 
     def _buy_fill_row(
         self,

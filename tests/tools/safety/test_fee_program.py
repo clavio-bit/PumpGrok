@@ -1,0 +1,409 @@
+"""Paper fee-program creator rule. Mocked RPC only. The operator kill file is not read."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import random
+from decimal import Decimal
+
+import httpx
+from pydantic import SecretStr
+
+from pumpgrok.config.settings import SafetyThresholds
+from pumpgrok.replay.clock import FixtureClock
+from pumpgrok.risk.session_kills import append_session_kill
+from pumpgrok.tools.onchain.fee_creator import (
+    FEE_PROGRAM_FLAG,
+    PUMP_FEES_PROGRAM_ID,
+    SHARING_CONFIG_DISCRIMINATOR,
+    SYSTEM_PROGRAM,
+    classify_account,
+    resolve_launcher,
+    sharing_config_discriminator,
+)
+from pumpgrok.tools.onchain.pumpswap_pda import PUMP_PROGRAM, _encode
+from pumpgrok.tools.onchain.rpc import RpcClient
+from pumpgrok.tools.safety.checks import CheckResult
+from pumpgrok.tools.safety.checks.readers import check_deployer_history
+from pumpgrok.tools.safety.score_report import _apply_fee_program, _kill_facts
+
+MINT = "7KUy5nbNhwfxJKMLZFJG9rKAkDR9T8M9UQTQHdAmpump"
+CREATOR = "2nD59rYpNJF6XS42ad8feqzNiAh9uYczdiuuY7E1r5Ww"
+LAUNCHER = _encode(bytes([4]) + bytes(31))
+SYSTEM = SYSTEM_PROGRAM
+START = 1_700_000_000.0
+
+
+def _disc() -> str:
+    return base64.b64encode(SHARING_CONFIG_DISCRIMINATOR + bytes(8)).decode("ascii")
+
+
+def _account(owner: str, *, executable: bool = False, data: str | None = None) -> dict[str, object]:
+    return {
+        "value": {
+            "owner": owner,
+            "executable": executable,
+            "lamports": 1,
+            "data": [data if data is not None else "", "base64"],
+        }
+    }
+
+
+def test_sharing_config_discriminator_matches_the_idl() -> None:
+    assert sharing_config_discriminator() == SHARING_CONFIG_DISCRIMINATOR
+
+
+def test_system_creator_is_unchanged() -> None:
+    assert classify_account(_account(SYSTEM)["value"], PUMP_FEES_PROGRAM_ID) == "system"
+    assert classify_account(None, PUMP_FEES_PROGRAM_ID) == "system"
+    row = check_deployer_history({"tokens_seen": 1, "rugs": 0, "fail_window_launches": 0})
+    assert row.status == "pass"
+    assert "fee program" not in row.reason
+
+
+def test_fees_program_account_is_recognized_and_other_owners_are_not() -> None:
+    fees = _account(PUMP_FEES_PROGRAM_ID, data=_disc())["value"]
+    assert classify_account(fees, PUMP_FEES_PROGRAM_ID) == "fees"
+    other = _account("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")["value"]
+    assert classify_account(other, PUMP_FEES_PROGRAM_ID) == "other"
+    executable = _account(PUMP_FEES_PROGRAM_ID, executable=True, data=_disc())["value"]
+    assert classify_account(executable, PUMP_FEES_PROGRAM_ID) == "other"
+    assert classify_account({"lamports": 1}, PUMP_FEES_PROGRAM_ID) == "unreadable"
+    short = _account(PUMP_FEES_PROGRAM_ID, data=base64.b64encode(b"\x00").decode())["value"]
+    assert classify_account(short, PUMP_FEES_PROGRAM_ID) == "unreadable"
+
+
+def _row(status: str, check_id: str = "honeypot") -> CheckResult:
+    return CheckResult(
+        id=check_id,  # type: ignore[arg-type]
+        status=status,  # type: ignore[arg-type]
+        weight=Decimal("0.1"),
+        reason=f"{check_id} {status}",
+    )
+
+
+def _gates(deployer: str = "fee_program_unresolved", **overrides: str) -> list[CheckResult]:
+    statuses = {
+        "mint_authority": "pass",
+        "freeze_authority": "pass",
+        "transfer_tax": "pass",
+        "token2022_extensions": "pass",
+        "honeypot": "pass",
+        "liquidity_depth": "pass",
+        "top10_concentration": "pass",
+        "bundler_cluster": "pass",
+        "deployer_history": deployer,
+    }
+    statuses.update(overrides)
+    return [_row(status, check_id) for check_id, status in statuses.items()]
+
+
+def test_unresolved_with_every_gate_passing_is_conditional(tmp_path) -> None:
+    path = tmp_path / "kills.jsonl"
+    path.write_text("", encoding="utf-8")
+    verdict = _apply_fee_program("CLEAR", _gates(), MINT, str(path), "paper")
+    assert verdict == "CONDITIONAL"
+
+
+def test_unresolved_top10_warn_is_kill(tmp_path) -> None:
+    path = tmp_path / "kills.jsonl"
+    path.write_text("", encoding="utf-8")
+    verdict = _apply_fee_program(
+        "CLEAR", _gates(top10_concentration="warn"), MINT, str(path), "paper"
+    )
+    assert verdict == "KILL"
+
+
+def test_unresolved_bundler_blind_does_not_stack_the_exception(tmp_path) -> None:
+    path = tmp_path / "kills.jsonl"
+    path.write_text("", encoding="utf-8")
+    verdict = _apply_fee_program(
+        "CONDITIONAL", _gates(bundler_cluster="blind"), MINT, str(path), "paper"
+    )
+    assert verdict == "KILL"
+
+
+def test_unresolved_bundler_warn_is_kill(tmp_path) -> None:
+    path = tmp_path / "kills.jsonl"
+    path.write_text("", encoding="utf-8")
+    verdict = _apply_fee_program("CLEAR", _gates(bundler_cluster="warn"), MINT, str(path), "paper")
+    assert verdict == "KILL"
+
+
+def test_other_owner_and_executable_and_unreadable_are_blind() -> None:
+    other = check_deployer_history(
+        {"tokens_seen": 0, "rugs": 0, "fail_window_launches": 0, "creator_owner": "other"}
+    )
+    assert other.status == "blind"
+    assert other.reason == "non-system creator"
+    unread = check_deployer_history(
+        {"tokens_seen": 0, "rugs": 0, "fail_window_launches": 0, "creator_owner": "unreadable"}
+    )
+    assert unread.status == "blind"
+    assert unread.reason == "creator account unreadable"
+
+
+def test_owner_rows_force_kill_through_the_required_blind_rule() -> None:
+    for reason_owner in ("other", "unreadable"):
+        row = check_deployer_history(
+            {
+                "tokens_seen": 0,
+                "rugs": 0,
+                "fail_window_launches": 0,
+                "creator_owner": reason_owner,
+            }
+        )
+        _blind, _advisory, _failed = _kill_facts([row], advisory_active=False)
+        assert row.id in _blind
+
+
+def test_coke_pattern_is_kill(tmp_path) -> None:
+    """$COKE: fees creator, top-10 WARN 24.89%, bundler BLIND. Must be KILL."""
+    path = tmp_path / "kills.jsonl"
+    path.write_text("", encoding="utf-8")
+    rows = _gates(top10_concentration="warn", bundler_cluster="blind")
+    rows = [
+        row.model_copy(update={"reason": "top-10 holders own 24.89% of supply", "value": 24.89})
+        if row.id == "top10_concentration"
+        else row
+        for row in rows
+    ]
+    assert _apply_fee_program("CLEAR", rows, MINT, str(path), "paper") == "KILL"
+    assert CREATOR
+
+
+def test_live_mode_does_not_apply_the_fallback(tmp_path) -> None:
+    path = tmp_path / "kills.jsonl"
+    path.write_text("", encoding="utf-8")
+    assert _apply_fee_program("CLEAR", _gates(), MINT, str(path), "live") == "CLEAR"
+
+
+def test_registry_listing_blocks_the_conditional(tmp_path) -> None:
+    path = tmp_path / "kills.jsonl"
+    append_session_kill(path, MINT, "session")
+    assert _apply_fee_program("CLEAR", _gates(), MINT, str(path), "paper") == "KILL"
+
+
+def _create_tx(mint: str, payer: str) -> dict[str, object]:
+    data = _encode(hashlib.sha256(b"global:create_v2").digest()[:8])
+    return {
+        "meta": {"err": None, "logMessages": [], "innerInstructions": []},
+        "transaction": {
+            "message": {
+                "accountKeys": [
+                    {"pubkey": payer, "signer": True},
+                    {"pubkey": mint, "signer": False},
+                ],
+                "instructions": [
+                    {
+                        "programId": PUMP_PROGRAM,
+                        "accounts": [mint, "auth", "curve", payer],
+                        "data": data,
+                    }
+                ],
+            }
+        },
+    }
+
+
+def _rpc(handler) -> RpcClient:
+    return RpcClient(
+        ["https://rpc.invalid"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        FixtureClock(start=START),
+        random.Random(1),
+        api_key=SecretStr("fee-test-key"),
+        api_key_hosts=["mainnet.helius-rpc.com"],
+    )
+
+
+async def test_not_a_create_and_non_system_signer_and_cap_are_unresolved() -> None:
+    def not_create(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        if method == "getSignaturesForAddress":
+            result: object = [{"signature": "oldest", "slot": 1}]
+        elif method == "getTransaction":
+            result = {
+                "meta": {"err": None, "logMessages": []},
+                "transaction": {"message": {"accountKeys": [{"pubkey": LAUNCHER, "signer": True}]}},
+            }
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    missed = await resolve_launcher(
+        _rpc(not_create),
+        MINT,
+        program_id=PUMP_FEES_PROGRAM_ID,
+        index=None,
+        page_limit=10,
+        page_budget=2,
+        fail_launches=10,
+        fail_window_days=1,
+        fail_rugs=1,
+    )
+    assert missed.resolved is False
+    assert missed.reason == "earliest tx is not a CREATE"
+
+    def non_system(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method, params = body["method"], body["params"]
+        if method == "getSignaturesForAddress":
+            result: object = [{"signature": "oldest", "slot": 1}]
+        elif method == "getTransaction":
+            result = _create_tx(MINT, LAUNCHER)
+        elif method == "getAccountInfo":
+            result = _account(PUMP_FEES_PROGRAM_ID, executable=True, data=_disc())
+        else:
+            raise AssertionError(method)
+        assert params
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    signer = await resolve_launcher(
+        _rpc(non_system),
+        MINT,
+        program_id=PUMP_FEES_PROGRAM_ID,
+        index=None,
+        page_limit=10,
+        page_budget=2,
+        fail_launches=10,
+        fail_window_days=1,
+        fail_rugs=1,
+    )
+    assert signer.resolved is False
+    assert signer.reason == "non-System signer"
+
+    def capped(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["method"] != "getSignaturesForAddress":
+            raise AssertionError(body["method"])
+        result = [{"signature": f"s{i}", "slot": i} for i in range(2)]
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    hit = await resolve_launcher(
+        _rpc(capped),
+        MINT,
+        program_id=PUMP_FEES_PROGRAM_ID,
+        index=None,
+        page_limit=2,
+        page_budget=1,
+        fail_launches=10,
+        fail_window_days=1,
+        fail_rugs=1,
+    )
+    assert hit.resolved is False
+    assert hit.reason == "signature_cap"
+
+
+async def test_resolved_launcher_is_judged_normally_and_is_deterministic() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        calls["n"] += 1
+        if method == "getSignaturesForAddress":
+            address = body["params"][0]
+            if address == MINT:
+                result: object = [{"signature": "oldest", "slot": 1}]
+            else:
+                result = []
+        elif method == "getTransaction":
+            result = _create_tx(MINT, LAUNCHER)
+        elif method == "getAccountInfo":
+            result = _account(SYSTEM)
+        elif method == "getSlot":
+            result = 10_000_000
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    async def once() -> object:
+        found = await resolve_launcher(
+            _rpc(handler),
+            MINT,
+            program_id=PUMP_FEES_PROGRAM_ID,
+            index=None,
+            page_limit=10,
+            page_budget=2,
+            fail_launches=10,
+            fail_window_days=1,
+            fail_rugs=1,
+        )
+        return found.resolved, found.launcher, found.reason, found.history
+
+    first = await once()
+    second = await once()
+    assert first == second
+    resolved, launcher, reason, history = first
+    assert resolved is False
+    assert reason == "subject CREATE missing"
+    assert launcher == LAUNCHER
+    assert history is not None
+    assert FEE_PROGRAM_FLAG not in str(history.get("creator_flag"))
+
+
+async def test_resolved_launcher_is_passed_with_the_flag(monkeypatch) -> None:
+    async def _history(*_args, **_kwargs):
+        return {
+            "tokens_seen": 1,
+            "rugs": 0,
+            "fail_window_launches": 0,
+            "mints": [MINT],
+            "subject_create_seen": True,
+            "truncated": False,
+            "rpc_errors": 0,
+            "unparsed_creates": 0,
+        }
+
+    monkeypatch.setattr("pumpgrok.tools.onchain.fee_creator.run_deployer_history", _history)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        if method == "getSignaturesForAddress":
+            result: object = [{"signature": "oldest", "slot": 1}]
+        elif method == "getTransaction":
+            result = _create_tx(MINT, LAUNCHER)
+        elif method == "getAccountInfo":
+            result = _account(SYSTEM)
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    first = await resolve_launcher(
+        _rpc(handler),
+        MINT,
+        program_id=PUMP_FEES_PROGRAM_ID,
+        index=None,
+        page_limit=10,
+        page_budget=2,
+        fail_launches=10,
+        fail_window_days=1,
+        fail_rugs=1,
+    )
+    second = await resolve_launcher(
+        _rpc(handler),
+        MINT,
+        program_id=PUMP_FEES_PROGRAM_ID,
+        index=None,
+        page_limit=10,
+        page_budget=2,
+        fail_launches=10,
+        fail_window_days=1,
+        fail_rugs=1,
+    )
+    assert first.resolved is True
+    assert second.resolved is True
+    assert first.launcher == second.launcher == LAUNCHER
+    assert first.history is not None and second.history is not None
+    assert first.history["creator_flag"] == f"{FEE_PROGRAM_FLAG}; launcher = {LAUNCHER}"
+    assert first.history["creator_flag"] == second.history["creator_flag"]
+    assert check_deployer_history(first.history).status == "pass"
+
+
+def test_thresholds_object_is_unchanged_for_the_normal_path() -> None:
+    assert SafetyThresholds().deployer_warn_launches == 3.0
