@@ -73,7 +73,7 @@ class CheckResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: CheckId
-    status: Literal["pass", "warn", "fail", "blind"]
+    status: Literal["pass", "warn", "fail", "blind", "fee_program_unresolved"]
     value: str | float | bool | None = None
     threshold: str | float | None = None
     weight: Decimal = Field(ge=0, le=1)

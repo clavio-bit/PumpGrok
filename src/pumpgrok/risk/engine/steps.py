@@ -376,6 +376,35 @@ class _EngineSteps:
         open_count = sum(1 for p in ctx.state.positions.values() if p.token_units > 0)
         if open_count >= int(self._budget.max_open_positions):
             raise _Fail("max_open_positions", f"open={open_count}")
+        if ctx.order.fee_program_unresolved and self._mode == "paper":
+            flagged = self._fee_program_open_count(ctx)
+            if flagged is None:
+                raise _Fail("max_open_positions", "fee_program_positions_unreadable")
+            if flagged >= 1:
+                raise _Fail("max_open_positions", "fee_program_open_limit")
+
+    def _fee_program_open_count(self, ctx: _StepCtx) -> int | None:
+        """Open positions tagged by a fee-program fill note. None if the book cannot be read."""
+        try:
+            open_mints = {mint for mint, pos in ctx.state.positions.items() if pos.token_units > 0}
+            flagged: set[str] = set()
+            for event in self._store.read(limit=None):
+                if event.get("type") != "JournalNote":
+                    continue
+                payload = event.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get("note_kind") != "note":
+                    continue
+                text = str(payload.get("text", ""))
+                if not text.startswith("creator = fee program mint="):
+                    continue
+                for mint in open_mints:
+                    if f"mint={mint}" in text:
+                        flagged.add(mint)
+            return len(flagged)
+        except (OSError, KeyError, TypeError):
+            return None
 
     def _step_already_open(self, ctx: _StepCtx) -> None:
         ctx.mark("already_open")
@@ -412,6 +441,17 @@ class _EngineSteps:
         if sized is None:
             raise _Fail("max_trade_fraction", "sol_price_unavailable")
         cap = int(self._budget.max_trade_fraction * ctx.equity) if sized < 0 else sized
+        if ctx.order.fee_program_unresolved and self._mode == "paper":
+            if ctx.order.max_slippage_bps > 500:
+                raise _Fail("max_trade_fraction", "fee_program_slippage")
+            one_usdc = trade_lamports_from_usdc(
+                bankroll_usdc=Decimal("1"),
+                fraction=Decimal("1"),
+                sol_price_usdc=self._sol_price_usdc,
+            )
+            if one_usdc is None:
+                raise _Fail("max_trade_fraction", "sol_price_unavailable")
+            cap = one_usdc if sized < 0 else min(cap, one_usdc)
         if ctx.final_size > cap:
             ctx.final_size = cap
             ctx.capped = True

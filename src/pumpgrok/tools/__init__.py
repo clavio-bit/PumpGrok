@@ -16,7 +16,7 @@ import random
 import re
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 
@@ -187,6 +187,10 @@ def _register_trading(
     honeypot: HoneypotProbe | None = None,
     deployer_index_base_url: str = "https://mainnet.helius-rpc.com",
     session_kill_file: str = "var/desk/session_kills.jsonl",
+    mode: Literal["paper", "live"] = "paper",
+    pump_fees_program_id: str = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+    fee_program_sig_page_limit: int = 1000,
+    fee_program_sig_page_budget: int = 4,
 ) -> None:
     """Scoring, quote/simulate/place/cancel and position tools (real adapter)."""
     reg.register(
@@ -196,6 +200,10 @@ def _register_trading(
             honeypot=honeypot,
             deployer_index_base_url=deployer_index_base_url,
             session_kill_file=session_kill_file,
+            mode=mode,
+            pump_fees_program_id=pump_fees_program_id,
+            fee_program_sig_page_limit=fee_program_sig_page_limit,
+            fee_program_sig_page_budget=fee_program_sig_page_budget,
         )
     )
     reg.register(build_quote_tool(adapter, clock))
@@ -421,6 +429,10 @@ def build_operator_registry(
         clock=active_clock,
         deployer_index_base_url=settings.safety.deployer_index_base_url,
         session_kill_file=str(kill_registry),
+        mode="live" if live else "paper",
+        pump_fees_program_id=settings.safety.pump_fees_program_id,
+        fee_program_sig_page_limit=settings.safety.fee_program_sig_page_limit,
+        fee_program_sig_page_budget=settings.safety.fee_program_sig_page_budget,
         honeypot=HoneypotProbe(
             client=client,
             probe_lamports=intended_probe_lamports(

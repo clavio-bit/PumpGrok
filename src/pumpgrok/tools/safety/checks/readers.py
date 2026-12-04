@@ -316,7 +316,7 @@ def _count(dep: dict[str, Any], key: str) -> int | None:
 
 
 def _deployer_row(
-    status: Literal["pass", "warn", "fail", "blind"],
+    status: Literal["pass", "warn", "fail", "blind", "fee_program_unresolved"],
     *,
     value: float | bool | None,
     threshold: str | float,
@@ -362,7 +362,7 @@ def _incomplete(dep: dict[str, Any]) -> bool:
     return bool(_gap_bits(dep))
 
 
-def check_deployer_history(
+def check_deployer_history(  # noqa: PLR0911
     dep: dict[str, Any], thresholds: SafetyThresholds | None = None
 ) -> CheckResult:
     """Fail a proven abusive pattern. WARN only when the scan is complete.
@@ -375,6 +375,30 @@ def check_deployer_history(
     complete scan.
     """
     active = thresholds if thresholds is not None else SafetyThresholds()
+    owner = dep.get("creator_owner")
+    if owner == "unreadable":
+        return _deployer_row(
+            "blind",
+            value=None,
+            threshold=active.deployer_warn_launches,
+            reason="creator account unreadable",
+        )
+    if owner == "other":
+        return _deployer_row(
+            "blind",
+            value=None,
+            threshold=active.deployer_warn_launches,
+            reason="non-system creator",
+        )
+    if dep.get("fee_program_unresolved") is True:
+        detail = dep.get("unresolved_reason")
+        text = detail if isinstance(detail, str) and detail else "fee program launcher unresolved"
+        return _deployer_row(
+            "fee_program_unresolved",
+            value=None,
+            threshold=active.deployer_warn_launches,
+            reason=text,
+        )
     seen = _count(dep, "tokens_seen")
     rugs = _count(dep, "rugs")
     short = _count(dep, "fail_window_launches")

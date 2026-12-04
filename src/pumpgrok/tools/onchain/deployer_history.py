@@ -111,6 +111,7 @@ class DeployerHistoryOut(ToolOutput):
     rpc_errors: int = Field(default=0, ge=0)
     unparsed_creates: int = Field(default=0, ge=0)
     subject_unreadable: bool = False
+    subject_create_seen: bool = True
 
 
 DEPLOYER_HISTORY_SPEC = ToolSpec(
@@ -763,6 +764,7 @@ async def _history_from_index(
     fail_window_days: int,
     fail_rugs: int,
     tx_limit: int,
+    count_seeded_subject: bool = True,
 ) -> dict[str, Any] | None:
     """Indexed creates, or None when the endpoint rejected header auth.
 
@@ -822,13 +824,15 @@ async def _history_from_index(
     if missed_subject and not proven:
         scan.subject_unreadable = True
         scan.undetermined = True
-    elif inp.subject_mint is not None:
+    elif inp.subject_mint is not None and count_seeded_subject:
         await _seed_subject(scan, rpc, inp.creator, inp.subject_mint)
     if not proven and (errors > 0 or unparsed > 0 or truncated or missed_subject):
         scan.truncated = True
         scan.undetermined = True
     out = _payload(inp, rpc, scan, fail_rugs=fail_rugs, tx_limit=tx_limit)
-    return DeployerHistoryOut.model_validate(out).model_dump()
+    stamped = DeployerHistoryOut.model_validate(out).model_dump()
+    stamped["subject_create_seen"] = _subject_seen(inp.subject_mint, stamped.get("mints"))
+    return stamped
 
 
 async def run_deployer_history(
@@ -839,6 +843,7 @@ async def run_deployer_history(
     fail_window_days: int = _DEFAULT_FAIL_WINDOW_DAYS,
     fail_rugs: int = _DEFAULT_FAIL_RUGS,
     index: CreateIndexConfig | None = None,
+    count_seeded_subject: bool = True,
 ) -> dict[str, Any]:
     """Count confirmed pump.fun creates. A configured index is preferred over the RPC scan."""
     launches = _positive(fail_launches, _DEFAULT_FAIL_LAUNCHES)
@@ -854,6 +859,7 @@ async def run_deployer_history(
             fail_window_days=window_days,
             fail_rugs=rugs,
             tx_limit=tx_limit,
+            count_seeded_subject=count_seeded_subject,
         )
         if indexed is not None:
             return indexed
@@ -868,7 +874,7 @@ async def run_deployer_history(
         fail_rugs=rugs,
         tx_limit=tx_limit,
     )
-    if inp.subject_mint is not None:
+    if inp.subject_mint is not None and count_seeded_subject:
         await _seed_subject(scan, rpc, inp.creator, inp.subject_mint)
     out = _payload(
         inp,
@@ -877,7 +883,15 @@ async def run_deployer_history(
         fail_rugs=rugs,
         tx_limit=tx_limit,
     )
-    return DeployerHistoryOut.model_validate(out).model_dump()
+    stamped = DeployerHistoryOut.model_validate(out).model_dump()
+    stamped["subject_create_seen"] = _subject_seen(inp.subject_mint, stamped.get("mints"))
+    return stamped
+
+
+def _subject_seen(subject: str | None, mints: object) -> bool:
+    if subject is None:
+        return True
+    return isinstance(mints, list) and subject in mints
 
 
 async def _seed_subject(scan: _Scan, rpc: RpcClient, creator: str, mint: str) -> None:
