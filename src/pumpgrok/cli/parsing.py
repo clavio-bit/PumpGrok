@@ -122,12 +122,27 @@ def _add_journal_ticket(verbs: _VerbsAction, mode_option: _Parser) -> None:
     ticket = verbs.add_parser("ticket", parents=[mode_option], help="ticket verbs")
     ticket_cmd = ticket.add_subparsers(dest="cmd", required=True, metavar="TICKET")
     ticket_cmd.add_parser("next", help="allocate the next ticket id")
-    ticket_create = ticket_cmd.add_parser("create", help="draft a ticket")
+    ticket_create = ticket_cmd.add_parser("create", parents=[mode_option], help="draft a ticket")
     ticket_create.add_argument("--mint", default=None, help="mint address")
     ticket_create.add_argument(
         "--ticket", default=None, type=_ticket, help="ticket id SOL-YYYYMMDD-NNN"
     )
     ticket_create.add_argument("--status", default=None, help="initial ticket status")
+    ticket_create.add_argument("--size", default=None, help="size token, as the human will type it")
+    ticket_create.add_argument("--unit", default=None, choices=("USDC", "SOL"), help="USDC or SOL")
+    ticket_create.add_argument("--slippage-bps", default=None, type=int, help="ticket slippage cap")
+    ticket_create.add_argument(
+        "--verdict-expires", default=None, help="UTC ISO-8601 RISK verdict deadline"
+    )
+    ticket_approve = ticket_cmd.add_parser(
+        "approve",
+        parents=[mode_option],
+        help="record a human_buy approval from the exact phrase",
+    )
+    ticket_approve.add_argument("--ticket", required=True, type=_ticket, help="drafted ticket id")
+    ticket_approve.add_argument("--phrase", required=True, help="verbatim human approval phrase")
+    ticket_approve.add_argument("--by", required=True, help="human or human:<name>")
+    ticket_approve.add_argument("--seat", default="chief", help="CHIEF records the human phrase")
     ticket_cmd.add_parser("list", help="list tickets")
 
 
@@ -185,6 +200,16 @@ def _add_tail(verbs: _VerbsAction, mode_option: _Parser) -> None:
     _add_paper_trade_flags(paper_buy)
     paper_sell = paper_cmd.add_parser("sell", help="paper sell against the paper engine")
     _add_paper_trade_flags(paper_sell)
+    exec_verb = verbs.add_parser("exec", parents=[mode_option], help="paper execution grant")
+    exec_cmd = exec_verb.add_subparsers(dest="cmd", required=True, metavar="EXEC")
+    exec_place = exec_cmd.add_parser(
+        "place", parents=[mode_option], help="SNIPER places one approved paper buy"
+    )
+    exec_place.add_argument("--ticket", required=True, type=_ticket, help="approved ticket id")
+    exec_place.add_argument(
+        "--approval-id", required=True, type=_approval_id, help="apr-<ULID> from ticket approve"
+    )
+    exec_place.add_argument("--seat", required=True, help="bot-04-sniper or sniper")
     live = verbs.add_parser("live", parents=[mode_option], help="live verbs")
     live_cmd = live.add_subparsers(dest="cmd", required=True, metavar="LIVE")
     live_confirm = live_cmd.add_parser("confirm", help="record a human live-gate confirmation")

@@ -30,6 +30,7 @@ from pumpgrok.cli.errors import (
 )
 from pumpgrok.cli.promotion import make_promotion_check
 from pumpgrok.cli.validators import _human_by, _mint_approval_id, _utc_now, size_sol_to_lamports
+from pumpgrok.cli.verbs_exec import route_ticket_phrase
 from pumpgrok.cli.wiring import (
     _call_use,
     _run_wired,
@@ -377,6 +378,9 @@ def _killswitch(args: argparse.Namespace, settings: Settings) -> int:
 
 def _ticket_verb(args: argparse.Namespace, settings: Settings) -> int:
     """Allocate and list paper tickets over the canonical ledger (R29, R33)."""
+    routed = route_ticket_phrase(args, settings)
+    if routed is not None:
+        return routed
     verb = f"ticket {args.cmd}"
     store = LedgerStore(str(PAPER_LEDGER_PATH))
     try:

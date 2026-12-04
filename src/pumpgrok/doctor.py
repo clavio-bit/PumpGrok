@@ -95,6 +95,10 @@ def doctor_report(settings: Settings) -> list[str]:
     present = sum(1 for status in statuses if status.present)
     absent = len(statuses) - present
     lines = [f"info  mode={settings.effective_mode} profile={current_profile()}"]
+    lines.append(
+        f"info  limits.max_slippage_bps={settings.limits.max_slippage_bps} "
+        "(paper overlay; a ticket above this cap is refused; blind_max_s is seconds, not bps)"
+    )
     lines.extend(status.line() for status in statuses)
     port = settings.health.port
     if port <= 0:
