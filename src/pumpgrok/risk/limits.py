@@ -24,6 +24,8 @@ class EngineLimits(BaseModel):
 
     min_trade_lamports: int = Field(default=10_000_000, ge=1)
     # Operator risk-limits note, 2026-11-19: 5 percent. PUMPGROK_LIMITS__MAX_SLIPPAGE_BPS.
+    # Paper overlay ``[limits] max_slippage_bps`` is 500. A ticket above this cap is refused.
+    # ``blind_max_s`` (300) is the data-stale window in seconds, not a slippage cap.
     max_slippage_bps: int = Field(default=500, ge=0, le=10_000)
     one_position_per_creator: bool = True
     daily_loss_basis: Literal["total", "realized"] = "total"

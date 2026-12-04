@@ -18,6 +18,7 @@ approvals always carry `token_units` from the rule engine and never come from a 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
@@ -62,6 +63,13 @@ class ApprovalRecord(BaseModel):
     raw_message: str
     at: datetime  # Clock time (R27)
     consumed: bool = False  # single-send: one approval, one order
+    # Set when CHIEF records a phrase. SNIPER places size_lamports and does not re-quote.
+    size_text: str = ""
+    size_unit: str = ""
+    usdc_per_sol_rate: str = ""
+    rate_source: str = ""
+    rate_at: str = ""
+    expires_at: str = ""
 
     HUMAN_KINDS: ClassVar[frozenset[str]] = frozenset(
         {
@@ -199,6 +207,100 @@ def parse_human_phrase(
     )
 
 
+@dataclass(frozen=True)
+class TradePhrase:
+    """One parsed human phrase. Lamports are applied later, once, with a sourced rate."""
+
+    ticket_id: str
+    mint: str
+    size_text: str
+    unit: Literal["USDC", "SOL"]
+    slippage_bps: int
+    raw: str
+
+
+def format_trade_phrase(
+    ticket_id: str, mint: str, size_text: str, unit: str, slippage_bps: int
+) -> str:
+    """The six-token phrase CHIEF stores on the ticket and the human must repeat."""
+    return f"approve {ticket_id} {mint} {size_text} {unit} {int(slippage_bps)}bps"
+
+
+def _slippage_bps(raw: str) -> int:
+    try:
+        slippage_bps = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"bad approval phrase slippage {raw!r}: want int bps") from exc
+    if not 0 <= slippage_bps <= 10_000:
+        raise ValueError(f"bad approval phrase slippage {raw!r}: want 0-10000 bps")
+    return slippage_bps
+
+
+def _size_text(raw: str) -> str:
+    try:
+        size = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError(f"bad size {raw!r}: want a positive decimal") from exc
+    if not size.is_finite() or size <= 0:
+        raise ValueError(f"bad size {raw!r}: want a positive decimal")
+    return raw
+
+
+def _mint_text(mint: str) -> None:
+    if not 32 <= len(mint) <= 44 or any(char not in _BASE58 for char in mint):
+        raise ValueError("bad approval phrase mint: want 32-44 base58 characters")
+
+
+def parse_trade_phrase(phrase: str) -> TradePhrase:
+    """Parse a human trade phrase. Five tokens are SOL. Six tokens name the unit.
+
+    Five: ``approve <ticket> <mint> <size-sol> <slippage-bps>``
+    Six: ``approve <ticket> <mint> <size> <USDC|SOL> <slippage>bps``
+    The six-token form is what the desk phrase uses. Size stays text here.
+    USDC becomes lamports once, at approval, from a sourced SOL/USDC rate.
+    """
+    parts = phrase.split()
+    if len(parts) == 5 and parts[0] == "approve":
+        _, ticket_id, mint, size_text, slippage_raw = parts
+        unit: Literal["USDC", "SOL"] = "SOL"
+    elif len(parts) == 6 and parts[0] == "approve":
+        _, ticket_id, mint, size_text, unit_raw, slippage_raw = parts
+        if unit_raw == "USDC":
+            unit = "USDC"
+        elif unit_raw == "SOL":
+            unit = "SOL"
+        else:
+            raise ValueError(f"bad approval phrase unit {unit_raw!r}: want USDC or SOL")
+        if not str(slippage_raw).endswith("bps"):
+            raise ValueError(f"bad approval phrase slippage {slippage_raw!r}: want <int>bps")
+        slippage_raw = str(slippage_raw)[:-3]
+    else:
+        raise ValueError(
+            "bad approval phrase: want `approve <ticket> <mint> <size-sol> <slippage>` "
+            "or `approve <ticket> <mint> <size> <USDC|SOL> <slippage>bps`"
+        )
+    if not TICKET_RE.fullmatch(ticket_id):
+        raise ValueError(f"bad approval phrase ticket {ticket_id!r}: want SOL-YYYYMMDD-NNN")
+    _mint_text(mint)
+    return TradePhrase(
+        ticket_id=ticket_id,
+        mint=mint,
+        size_text=_size_text(size_text),
+        unit=unit,
+        slippage_bps=_slippage_bps(slippage_raw),
+        raw=phrase,
+    )
+
+
+def lamports_for_phrase(parsed: TradePhrase, price_usdc_per_sol: Decimal | None) -> int:
+    """Convert the phrase size once. SOL uses the phrase. USDC needs a positive rate."""
+    if parsed.unit == "SOL":
+        return _sol_to_lamports(parsed.size_text)
+    if price_usdc_per_sol is None or price_usdc_per_sol <= 0:
+        raise ValueError("sol price unread")
+    return sol_to_lamports(Decimal(parsed.size_text) / price_usdc_per_sol)
+
+
 def record_human_approval(
     store: LedgerStore,
     record: ApprovalRecord,
@@ -228,5 +330,11 @@ def record_human_approval(
             "exit_rule_id": record.exit_rule_id or "",
             "raw_message": record.raw_message,
             "consumed": False,
+            "size_text": record.size_text,
+            "size_unit": record.size_unit,
+            "usdc_per_sol_rate": record.usdc_per_sol_rate,
+            "rate_source": record.rate_source,
+            "rate_at": record.rate_at,
+            "expires_at": record.expires_at,
         },
     )

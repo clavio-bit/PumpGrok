@@ -26,7 +26,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_serializer
 
 EventSource = Literal["paper", "replay", "manual"]
 
@@ -314,6 +314,31 @@ class ApprovalRecorded(_ClosedModel):
     exit_rule_id: str = ""
     raw_message: str = ""
     consumed: StrictBool = False
+    # Approval-time sizing. Empty on older rows and on SOL phrases that
+    # carry no quote. The rate is a decimal string, never a float.
+    size_text: str = ""
+    size_unit: str = ""
+    usdc_per_sol_rate: str = ""
+    rate_source: str = ""
+    rate_at: str = ""
+    expires_at: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_sizing(self, handler: Any) -> dict[str, Any]:
+        """Drop unset sizing fields so older approval rows keep their hash."""
+        dumped: dict[str, Any] = handler(self)
+        data = dumped
+        for key in (
+            "size_text",
+            "size_unit",
+            "usdc_per_sol_rate",
+            "rate_source",
+            "rate_at",
+            "expires_at",
+        ):
+            if data.get(key) in ("", None):
+                data.pop(key, None)
+        return data
 
 
 EVENT_MODELS: dict[EventType, type[_ClosedModel]] = {

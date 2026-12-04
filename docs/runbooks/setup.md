@@ -28,8 +28,15 @@ Copy the example environment file to `.env` before the first run and fill in the
 - Never request, accept, or store seed phrases or private keys. The wallet connects via human screen hand-off only.
 - Ported code under `src/pumpgrok/` (tools, engine, config, CLI, ledger) is the implementation of record. No other copy is an oracle.
 
+## Paper buy
+
+CHIEF drafts and records a human phrase. SNIPER places one paper buy. The
+commands, the 500 bps paper cap, and the refusals are in
+`docs/runbooks/paper-sniper.md`.
+
 ## References
 
 - Normative setup: `SETUP.md`
+- Paper buy: `docs/runbooks/paper-sniper.md`
 - Desk constitution: `rules/pumpgrok-team.mdc`, skill `desk-operating-model`
 - Boot order: skills `pumpgrok-setup`, `tool-connections`, `desk-risk-limits`

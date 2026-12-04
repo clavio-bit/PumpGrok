@@ -250,6 +250,12 @@ class RiskEngine(_EngineSteps):
                     raw_message=str(payload.get("raw_message", "")),
                     at=datetime.fromisoformat(str(payload.get("at", ""))),
                     consumed=False,
+                    size_text=str(payload.get("size_text") or ""),
+                    size_unit=str(payload.get("size_unit") or ""),
+                    usdc_per_sol_rate=str(payload.get("usdc_per_sol_rate") or ""),
+                    rate_source=str(payload.get("rate_source") or ""),
+                    rate_at=str(payload.get("rate_at") or ""),
+                    expires_at=str(payload.get("expires_at") or ""),
                 )
             except ValueError:
                 continue

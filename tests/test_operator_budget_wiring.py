@@ -156,7 +156,7 @@ def test_operator_slippage_limit_clamps_request_in_ledger(tmp_path: Path) -> Non
 
 
 def test_build_adapter_without_settings_uses_default_limit(tmp_path: Path) -> None:
-    """Objects without risk/limits attributes get defaults; the 300 bps ceiling admits the move."""
+    """Objects without risk/limits attributes get the 500 bps default, which admits the move."""
     rows, outcome = _buy_outcome(tmp_path, object())
     assert isinstance(outcome, Fill)
     assert outcome.status.value == "filled"
