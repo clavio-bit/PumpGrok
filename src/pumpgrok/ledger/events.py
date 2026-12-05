@@ -322,10 +322,18 @@ class ApprovalRecorded(_ClosedModel):
     rate_source: str = ""
     rate_at: str = ""
     expires_at: str = ""
+    # Human-attestation fields. Empty on older rows and on engine approvals.
+    # Omitted when unset so those rows keep their hash. The CLI cannot
+    # cryptographically prove a human; these are the stored attestation.
+    phrase_hash: str = ""
+    ticket_hash: str = ""
+    human_msg_ref: str = ""
+    fee_program_creator: StrictBool = False
+    fee_program_unresolved: StrictBool = False
 
     @model_serializer(mode="wrap")
     def _omit_empty_sizing(self, handler: Any) -> dict[str, Any]:
-        """Drop unset sizing fields so older approval rows keep their hash."""
+        """Drop unset sizing and attestation fields so older approval rows keep their hash."""
         dumped: dict[str, Any] = handler(self)
         data = dumped
         for key in (
@@ -335,8 +343,14 @@ class ApprovalRecorded(_ClosedModel):
             "rate_source",
             "rate_at",
             "expires_at",
+            "phrase_hash",
+            "ticket_hash",
+            "human_msg_ref",
         ):
             if data.get(key) in ("", None):
+                data.pop(key, None)
+        for key in ("fee_program_creator", "fee_program_unresolved"):
+            if data.get(key) is False:
                 data.pop(key, None)
         return data
 

@@ -1,0 +1,258 @@
+"""RISK mint verdicts. Only the risk seat writes one.
+
+A paper ticket, its approval, and the sniper place all require the latest
+verdict for that exact mint to be CLEAR or CONDITIONAL, unexpired, and
+written by ``bot-02-risk``. KILL, a missing row, a bad row, or an expired
+row refuses. Session kills are a separate registry and are not cleared here.
+
+The text shape is one line::
+
+    RISK verdict=<CLEAR|CONDITIONAL|KILL> mint=<mint> at=<utc> expires=<utc> flags=<flags>
+
+``flags`` is ``none`` or a comma-separated subset of ``fee_program_creator``
+and ``fee_program_unresolved``. Unresolved implies the creator flag.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from pumpgrok.core.risk_budget import RiskBudget
+from pumpgrok.ledger.store import LedgerStore
+from pumpgrok.replay.clock import format_ts_utc, parse_ts_utc
+from pumpgrok.risk.engine.constants import KILL_VERDICT_RE
+from pumpgrok.tools import ensure_paper_genesis
+
+RISK_SEAT = "bot-02-risk"
+RISK_SEAT_ALIASES = frozenset({RISK_SEAT, "risk"})
+FLAG_CREATOR = "fee_program_creator"
+FLAG_UNRESOLVED = "fee_program_unresolved"
+_FLAG_ORDER = (FLAG_CREATOR, FLAG_UNRESOLVED)
+_KNOWN_FLAGS = frozenset(_FLAG_ORDER)
+_VERDICTS = frozenset({"CLEAR", "CONDITIONAL", "KILL"})
+
+_LINE = re.compile(
+    r"^RISK verdict=(?P<verdict>CLEAR|CONDITIONAL|KILL) "
+    r"mint=(?P<mint>\S+) "
+    r"at=(?P<at>\S+) "
+    r"expires=(?P<expires>\S+) "
+    r"flags=(?P<flags>\S+)$"
+)
+
+
+class VerdictError(Exception):
+    """The verdict record was refused. ``reason`` is the CLI code."""
+
+    def __init__(self, reason: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True, slots=True)
+class MintVerdict:
+    """One risk-seat verdict for one mint."""
+
+    mint: str
+    verdict: str
+    flags: frozenset[str]
+    at: str
+    expires: str
+    seat: str
+
+    @property
+    def fee_program_creator(self) -> bool:
+        return FLAG_CREATOR in self.flags
+
+    @property
+    def fee_program_unresolved(self) -> bool:
+        return FLAG_UNRESOLVED in self.flags
+
+
+def format_flags(flags: frozenset[str]) -> str:
+    """Stable flag token. Empty is ``none``."""
+    ordered = [name for name in _FLAG_ORDER if name in flags]
+    return ",".join(ordered) if ordered else "none"
+
+
+def parse_flags(text: str) -> frozenset[str]:
+    """Parse a flags token. Unknown names and a bare unresolved flag are refused."""
+    if text == "none":
+        return frozenset()
+    parts = frozenset(piece for piece in text.split(",") if piece)
+    if not parts or not parts <= _KNOWN_FLAGS:
+        raise ValueError(f"bad verdict flags {text!r}")
+    if FLAG_UNRESOLVED in parts and FLAG_CREATOR not in parts:
+        raise ValueError("fee_program_unresolved requires fee_program_creator")
+    return parts
+
+
+def verdict_line(*, verdict: str, mint: str, at: str, expires: str, flags: frozenset[str]) -> str:
+    """The one line stored on the verdict note."""
+    return (
+        f"RISK verdict={verdict} mint={mint} at={at} expires={expires} flags={format_flags(flags)}"
+    )
+
+
+def parse_verdict_line(text: str) -> MintVerdict | None:
+    """The structured line, or None when the text is a different note."""
+    match = _LINE.fullmatch(text.strip())
+    if match is None:
+        return None
+    try:
+        flags = parse_flags(match.group("flags"))
+    except ValueError:
+        return None
+    return MintVerdict(
+        mint=match.group("mint"),
+        verdict=match.group("verdict"),
+        flags=flags,
+        at=match.group("at"),
+        expires=match.group("expires"),
+        seat=RISK_SEAT,
+    )
+
+
+def _legacy_kill(text: str, mint: str) -> MintVerdict | None:
+    """An older ``verdict=KILL mint=`` note with no expiry. It still refuses."""
+    match = KILL_VERDICT_RE.match(text.strip())
+    if match is None or match.group("mint") != mint:
+        return None
+    return MintVerdict(
+        mint=mint, verdict="KILL", flags=frozenset(), at="", expires="", seat=RISK_SEAT
+    )
+
+
+def latest_mint_verdict(store: LedgerStore, mint: str) -> MintVerdict | None:
+    """The last risk-seat verdict for ``mint``. Other seats are ignored."""
+    found: MintVerdict | None = None
+    for event in store.read(types=["JournalNote"], limit=None):
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("note_kind") != "verdict" or payload.get("seat") != RISK_SEAT:
+            continue
+        text = str(payload.get("text") or "")
+        parsed = parse_verdict_line(text)
+        if parsed is not None and parsed.mint == mint:
+            found = parsed
+            continue
+        legacy = _legacy_kill(text, mint)
+        if legacy is not None:
+            found = legacy
+    return found
+
+
+def verdict_problem(
+    found: MintVerdict | None,
+    mint: str,
+    now: float,
+    *,
+    ticket_flags: frozenset[str] | None = None,
+) -> str:
+    """Empty when the verdict may authorise a paper ticket. Otherwise a reason code."""
+    reason = ""
+    deadline: float | None
+    if found is None or found.mint != mint:
+        reason = "verdict_missing"
+    elif found.verdict == "KILL":
+        reason = "verdict_kill"
+    elif found.verdict not in ("CLEAR", "CONDITIONAL") or not found.expires:
+        reason = "verdict_mismatch"
+    else:
+        try:
+            deadline = parse_ts_utc(found.expires)
+        except ValueError:
+            deadline = None
+        flags_differ = ticket_flags is not None and found.flags != ticket_flags
+        if deadline is None or flags_differ:
+            reason = "verdict_mismatch"
+        elif now > deadline:
+            reason = "risk_verdict_expired"
+    return reason
+
+
+def require_mint_verdict(
+    store: LedgerStore,
+    mint: str,
+    now: float,
+    *,
+    ticket_flags: frozenset[str] | None = None,
+) -> MintVerdict:
+    """The usable verdict, or ``VerdictError``."""
+    found = latest_mint_verdict(store, mint)
+    reason = verdict_problem(found, mint, now, ticket_flags=ticket_flags)
+    if reason or found is None:
+        detail = {
+            "verdict_missing": f"no RISK verdict for {mint}",
+            "verdict_kill": f"RISK verdict for {mint} is KILL",
+            "verdict_mismatch": f"RISK verdict for {mint} does not match the ticket",
+            "risk_verdict_expired": f"RISK verdict for {mint} has expired",
+        }.get(reason, f"RISK verdict for {mint} was refused")
+        raise VerdictError(reason or "verdict_missing", detail)
+    return found
+
+
+def acting_risk_seat(seat: str) -> str:
+    """``bot-02-risk`` for the risk seat. Any other seat is refused."""
+    if seat in RISK_SEAT_ALIASES:
+        return RISK_SEAT
+    raise VerdictError("seat_refused", "only the risk seat records a mint verdict")
+
+
+def record_risk_verdict(
+    store: LedgerStore,
+    *,
+    mint: str,
+    verdict: str,
+    flags: frozenset[str],
+    at: str,
+    expires: str,
+    seat: str,
+    budget: RiskBudget,
+    mode: str = "paper",
+) -> str:
+    """Append one risk-seat verdict. Returns the stored line."""
+    if mode != "paper":
+        raise VerdictError("live_refused", "live mode is refused; paper only")
+    acting = acting_risk_seat(seat)
+    if verdict not in _VERDICTS:
+        raise VerdictError("bad_verdict", "verdict must be CLEAR, CONDITIONAL, or KILL")
+    if not 32 <= len(mint) <= 44:
+        raise VerdictError("bad_mint", "mint must be 32-44 characters")
+    try:
+        parse_ts_utc(at)
+        parse_ts_utc(expires)
+    except ValueError as exc:
+        raise VerdictError("bad_expiry", "verdict times must be UTC ISO-8601") from exc
+    try:
+        checked = parse_flags(format_flags(flags))
+    except ValueError as exc:
+        raise VerdictError("bad_flags", str(exc)) from exc
+    if checked != flags:
+        raise VerdictError("bad_flags", "verdict flags are not a known set")
+    line = verdict_line(verdict=verdict, mint=mint, at=at, expires=expires, flags=flags)
+    if parse_verdict_line(line) is None:
+        raise VerdictError("bad_verdict", "verdict line did not parse")
+    ensure_paper_genesis(store, budget)
+    store.append(
+        ts_utc=at,
+        source="paper",
+        correlation_id="desk",
+        idempotency_key=f"risk-verdict|{mint}|{at}|{verdict}|{format_flags(flags)}",
+        type="JournalNote",
+        payload={
+            "source": "paper",
+            "seat": acting,
+            "note_kind": "verdict",
+            "text": line,
+            "refs": [mint],
+        },
+    )
+    return line
+
+
+def canonical_expiry(text: str) -> str:
+    """UTC timestamp rendered the same way the ledger clock writes one."""
+    return format_ts_utc(parse_ts_utc(text))

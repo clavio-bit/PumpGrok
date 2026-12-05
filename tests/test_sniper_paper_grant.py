@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from pumpgrok.cli import main
-from pumpgrok.core.approvals import parse_human_phrase, parse_trade_phrase
+from pumpgrok.core.approvals import parse_human_phrase, parse_trade_phrase, sha256_text
 from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.core.units import sol_to_lamports
 from pumpgrok.execution.paper_adapter.models import CurveSnapshot
@@ -27,8 +27,9 @@ from pumpgrok.gateway import (
     record_ticket_approval,
 )
 from pumpgrok.ledger.store import LedgerStore
-from pumpgrok.replay.clock import FixtureClock
+from pumpgrok.replay.clock import FixtureClock, format_ts_utc
 from pumpgrok.risk.limits import EngineLimits
+from pumpgrok.risk.verdicts import FLAG_CREATOR, record_risk_verdict
 
 START = 1_769_900_000.0
 SEED = 7
@@ -68,21 +69,69 @@ def _rows(store: LedgerStore, kind: str) -> list[dict[str, object]]:
     return [row for row in store.read(limit=None) if row["type"] == kind]
 
 
-def _draft(
-    store: LedgerStore, clock: FixtureClock, phrase: str = PHRASE, expires: str = ""
+def _kill_for(store: LedgerStore) -> Path:
+    """Empty registry beside the temp ledger. Never the operator file."""
+    path = store.path.parent / "session_kills.jsonl"
+    if not path.exists():
+        path.write_text("", encoding="utf-8")
+    return path
+
+
+def _seed(
+    store: LedgerStore,
+    clock: FixtureClock,
+    *,
+    mint: str = MINT,
+    verdict: str = "CLEAR",
+    flags: frozenset[str] = frozenset(),
+    ttl_s: float = 86_400.0,
 ) -> None:
-    size, unit, slippage = "2", "USDC", 500
+    record_risk_verdict(
+        store,
+        mint=mint,
+        verdict=verdict,  # type: ignore[arg-type]
+        flags=flags,
+        at=clock.utc_iso(),
+        expires=format_ts_utc(clock.now() + ttl_s),
+        seat="bot-02-risk",
+        budget=RiskBudget(),
+    )
+
+
+def _draft(
+    store: LedgerStore,
+    clock: FixtureClock,
+    phrase: str = PHRASE,
+    expires: str = "",
+    *,
+    flags: frozenset[str] = frozenset(),
+    sol_price: Decimal | None = None,
+    size: str | None = None,
+    unit: str | None = None,
+    slippage: int = 500,
+) -> None:
+    chosen_size, chosen_unit = "2", "USDC"
     if phrase == SOL_PHRASE:
-        size, unit = "0.02", "SOL"
+        chosen_size, chosen_unit = "0.02", "SOL"
+    if size is not None:
+        chosen_size = size
+    if unit is not None:
+        chosen_unit = unit
+    _seed(store, clock, flags=flags)
+    price = sol_price
+    if chosen_unit == "SOL" and price is None:
+        price = Decimal("100")
     draft_ticket(
         store,
         ticket_id=TICKET,
         mint=MINT,
-        size_text=size,
-        unit=unit,
+        size_text=chosen_size,
+        unit=chosen_unit,
         slippage_bps=slippage,
         ts_utc=clock.utc_iso(),
         budget=RiskBudget(),
+        session_kill_path=_kill_for(store),
+        sol_price_usdc=price,
         expires_at=expires,
     )
 
@@ -101,6 +150,7 @@ async def _approve(
     by: str = "human",
     seat: str = "chief",
     mode: str = "paper",
+    human_msg_ref: str = "operator-msg-1",
 ) -> object:
     return await record_ticket_approval(
         store,
@@ -113,6 +163,8 @@ async def _approve(
         approval_id=new_approval_id(clock, SEED),
         price_reader=reader,  # type: ignore[arg-type]
         max_slippage_bps=cap,
+        human_msg_ref=human_msg_ref,
+        session_kill_path=_kill_for(store),
         mode=mode,
     )
 
@@ -180,6 +232,9 @@ async def test_happy_path_records_rate_and_one_fill(tmp_path: Path) -> None:
         _draft(store, clock)
         record = await _approve(store, clock)
         assert record.raw_message == PHRASE  # type: ignore[attr-defined]
+        assert record.phrase_hash == sha256_text(PHRASE)  # type: ignore[attr-defined]
+        assert record.human_msg_ref == "operator-msg-1"  # type: ignore[attr-defined]
+        assert record.approved_by == "human:human"  # type: ignore[attr-defined]
         assert record.size_lamports == sol_to_lamports(Decimal("2") / Decimal("100"))  # type: ignore[attr-defined]
         assert record.usdc_per_sol_rate == "100"  # type: ignore[attr-defined]
         assert record.rate_source == "fixture"  # type: ignore[attr-defined]
@@ -198,18 +253,20 @@ async def test_happy_path_records_rate_and_one_fill(tmp_path: Path) -> None:
         store.close()
 
 
-async def test_sol_phrase_converts_without_a_price_read(tmp_path: Path) -> None:
+async def test_sol_phrase_keeps_phrase_lamports_and_checks_the_usdc_cap(tmp_path: Path) -> None:
+    """0.02 SOL stays 0.02 SOL. The rate is read only to prove the 2 USDC cap."""
     clock = FixtureClock(START)
     store = _open(tmp_path)
 
-    async def _refuse() -> tuple[Decimal, str]:
-        raise AssertionError("SOL phrase must not read a price")
+    async def _fifty() -> tuple[Decimal, str]:
+        return Decimal("50"), "fixture"
 
     try:
-        _draft(store, clock, SOL_PHRASE)
-        record = await _approve(store, clock, SOL_PHRASE, reader=_refuse)
+        _draft(store, clock, SOL_PHRASE, sol_price=Decimal("50"))
+        record = await _approve(store, clock, SOL_PHRASE, reader=_fifty)
         assert record.size_lamports == sol_to_lamports(Decimal("0.02"))  # type: ignore[attr-defined]
-        assert record.usdc_per_sol_rate == ""  # type: ignore[attr-defined]
+        assert record.usdc_per_sol_rate == "50"  # type: ignore[attr-defined]
+        assert record.size_lamports != sol_to_lamports(Decimal("0.02") / Decimal("50"))  # type: ignore[attr-defined]
     finally:
         store.close()
 
@@ -387,18 +444,12 @@ async def test_approve_refuses_live_seat_and_over_cap(tmp_path: Path) -> None:
             await _approve(store, clock, by="bot-04-sniper")
         assert signer.value.reason == "not_human"
         wide = f"approve {TICKET} {MINT} 2 USDC 600bps"
+        with pytest.raises(ApprovalError) as named:
+            await _approve(store, clock, by="human:alice")
+        assert named.value.reason == "not_human"
         store.close()
         store = _open(tmp_path / "wide")
-        draft_ticket(
-            store,
-            ticket_id=TICKET,
-            mint=MINT,
-            size_text="2",
-            unit="USDC",
-            slippage_bps=600,
-            ts_utc=clock.utc_iso(),
-            budget=RiskBudget(),
-        )
+        _draft(store, clock, wide, slippage=600)
         with pytest.raises(ApprovalError) as cap:
             await _approve(store, clock, wide, cap=500)
         assert cap.value.reason == "slippage_cap"
@@ -443,6 +494,8 @@ def test_cli_live_and_non_sniper_do_not_open_a_ledger(
                 PHRASE,
                 "--by",
                 "human",
+                "--human-msg-ref",
+                "operator-msg-1",
             ]
         )
         == 3
@@ -468,3 +521,70 @@ def test_cli_live_and_non_sniper_do_not_open_a_ledger(
     captured = capsys.readouterr().out
     assert "seat_refused" in captured
     assert not (tmp_path / "var").exists()
+
+
+def test_create_refuses_a_missing_or_killed_verdict_and_an_oversized_ticket(tmp_path: Path) -> None:
+    clock = FixtureClock(START)
+    store = _open(tmp_path)
+    kill = _kill_for(store)
+    try:
+        with pytest.raises(ApprovalError) as missing:
+            draft_ticket(
+                store,
+                ticket_id=TICKET,
+                mint=MINT,
+                size_text="2",
+                unit="USDC",
+                slippage_bps=500,
+                ts_utc=clock.utc_iso(),
+                budget=RiskBudget(),
+                session_kill_path=kill,
+            )
+        assert missing.value.reason == "verdict_missing"
+        _seed(store, clock, verdict="KILL")
+        with pytest.raises(ApprovalError) as killed:
+            draft_ticket(
+                store,
+                ticket_id=TICKET,
+                mint=MINT,
+                size_text="2",
+                unit="USDC",
+                slippage_bps=500,
+                ts_utc=clock.utc_iso(),
+                budget=RiskBudget(),
+                session_kill_path=kill,
+            )
+        assert killed.value.reason == "verdict_kill"
+        store.close()
+        store = _open(tmp_path / "cap")
+        kill = _kill_for(store)
+        _seed(store, clock)
+        with pytest.raises(ApprovalError) as sized:
+            draft_ticket(
+                store,
+                ticket_id=TICKET,
+                mint=MINT,
+                size_text="3",
+                unit="USDC",
+                slippage_bps=500,
+                ts_utc=clock.utc_iso(),
+                budget=RiskBudget(),
+                session_kill_path=kill,
+            )
+        assert sized.value.reason == "size_cap"
+        _seed(store, clock, flags=frozenset({FLAG_CREATOR}))
+        with pytest.raises(ApprovalError) as fee:
+            draft_ticket(
+                store,
+                ticket_id="SOL-20261204-003",
+                mint=MINT,
+                size_text="2",
+                unit="USDC",
+                slippage_bps=500,
+                ts_utc=format_ts_utc(clock.now() + 1),
+                budget=RiskBudget(),
+                session_kill_path=kill,
+            )
+        assert fee.value.reason == "size_cap"
+    finally:
+        store.close()

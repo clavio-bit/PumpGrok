@@ -376,12 +376,17 @@ class _EngineSteps:
         open_count = sum(1 for p in ctx.state.positions.values() if p.token_units > 0)
         if open_count >= int(self._budget.max_open_positions):
             raise _Fail("max_open_positions", f"open={open_count}")
-        if ctx.order.fee_program_unresolved and self._mode == "paper":
+        if self._fee_program_buy(ctx):
             flagged = self._fee_program_open_count(ctx)
             if flagged is None:
                 raise _Fail("max_open_positions", "fee_program_positions_unreadable")
             if flagged >= 1:
                 raise _Fail("max_open_positions", "fee_program_open_limit")
+
+    def _fee_program_buy(self, ctx: _StepCtx) -> bool:
+        """Paper buy whose creator is the pump fee program, resolved or not."""
+        order = ctx.order
+        return self._mode == "paper" and (order.fee_program_creator or order.fee_program_unresolved)
 
     def _fee_program_open_count(self, ctx: _StepCtx) -> int | None:
         """Open positions tagged by a fee-program fill note. None if the book cannot be read."""
@@ -441,7 +446,7 @@ class _EngineSteps:
         if sized is None:
             raise _Fail("max_trade_fraction", "sol_price_unavailable")
         cap = int(self._budget.max_trade_fraction * ctx.equity) if sized < 0 else sized
-        if ctx.order.fee_program_unresolved and self._mode == "paper":
+        if self._fee_program_buy(ctx):
             if ctx.order.max_slippage_bps > 500:
                 raise _Fail("max_trade_fraction", "fee_program_slippage")
             one_usdc = trade_lamports_from_usdc(

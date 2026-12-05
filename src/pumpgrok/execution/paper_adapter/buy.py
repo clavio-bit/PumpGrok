@@ -531,7 +531,7 @@ class _BuyMixin:
                 slipped=slipped,
             )
         ]
-        if request.fee_program_unresolved:
+        if request.fee_program_creator or request.fee_program_unresolved:
             rows.append(self._fee_program_note(request, order_id, ledger_source, correlation_id))
         if not had_position:
             rows.append(
