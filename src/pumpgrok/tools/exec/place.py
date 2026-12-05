@@ -49,6 +49,9 @@ class PlaceIn(ToolInput):
     quote_id: str | None = None
     # Set only by the exit seat's rule engine (TOOL-009). The gateway schema omits it.
     exit_reason: ExitRuleReason | None = None
+    # Copied from the RISK verdict through the ticket and the approval.
+    fee_program_creator: bool = False
+    fee_program_unresolved: bool = False
 
     @model_validator(mode="after")
     def _size_matches_side(self) -> Self:

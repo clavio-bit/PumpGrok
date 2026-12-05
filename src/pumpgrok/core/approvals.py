@@ -6,7 +6,10 @@ written inside the same `BEGIN IMMEDIATE` transaction as the `OrderPlaced` it
 authorises; `consumed` here is the reduced view of those rows.
 
 A human trade approval is the exact phrase
-`approve <ticket> <mint> <size-sol> <slippage-bps>` (constitution 2, R17):
+`approve <ticket> <mint> <size-sol> <slippage-bps>` (constitution 2, R17).
+The CLI stores the verbatim phrase, its sha256, the ticket sha256, and a
+message reference. It cannot cryptographically prove a human typed them.
+The signer is the literal ``human``, never a seat id.
 five whitespace-separated tokens, matched token for token against the ticket.
 `size-sol` is decimal SOL at the phrase boundary, converted once to lamports
 here (R28). The phrase carries no side: the caller names `human_buy` (buys)
@@ -17,6 +20,7 @@ approvals always carry `token_units` from the rule engine and never come from a 
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -70,6 +74,15 @@ class ApprovalRecord(BaseModel):
     rate_source: str = ""
     rate_at: str = ""
     expires_at: str = ""
+    # Attestation only. The CLI cannot cryptographically prove a human typed
+    # the phrase. ``phrase_hash`` is sha256 of the verbatim phrase.
+    # ``ticket_hash`` is sha256 of the full ticket text. ``human_msg_ref`` is
+    # the operator's reference to the human's message. Empty on engine approvals.
+    phrase_hash: str = ""
+    ticket_hash: str = ""
+    human_msg_ref: str = ""
+    fee_program_creator: bool = False
+    fee_program_unresolved: bool = False
 
     HUMAN_KINDS: ClassVar[frozenset[str]] = frozenset(
         {
@@ -336,5 +349,15 @@ def record_human_approval(
             "rate_source": record.rate_source,
             "rate_at": record.rate_at,
             "expires_at": record.expires_at,
+            "phrase_hash": record.phrase_hash,
+            "ticket_hash": record.ticket_hash,
+            "human_msg_ref": record.human_msg_ref,
+            "fee_program_creator": record.fee_program_creator,
+            "fee_program_unresolved": record.fee_program_unresolved,
         },
     )
+
+
+def sha256_text(text: str) -> str:
+    """sha256 hex of the exact UTF-8 bytes. Used for the phrase and the ticket."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()

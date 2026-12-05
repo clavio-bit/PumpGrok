@@ -1,0 +1,7 @@
+{
+  "name": "COKE",
+  "launcher": "gVDXhoGbePACvSqN7CZBtQXFW9eyJwsgudPEwSydAkx",
+  "failed_fee_payer": "7sNoGcoS11111111111111111111111111111111",
+  "launcher_owner": "11111111111111111111111111111111",
+  "note": "The failed transaction fee payer is not the launcher. The successful create fee payer is System-owned. The safety replay stays KILL."
+}

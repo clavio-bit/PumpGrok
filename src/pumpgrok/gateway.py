@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +24,9 @@ from pumpgrok.core.approvals import (
     lamports_for_phrase,
     parse_trade_phrase,
     record_human_approval,
+    sha256_text,
 )
+from pumpgrok.core.bankroll import paper_ticket_cap_usdc, trade_lamports_from_usdc
 from pumpgrok.core.ids import IdFactory, bind_calling_seat
 from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.execution.paper_adapter.adapter import PaperAdapter
@@ -35,6 +37,16 @@ from pumpgrok.replay.rng import make_rng
 from pumpgrok.risk.engine import RiskEngine
 from pumpgrok.risk.engine.constants import BUY_SEAT
 from pumpgrok.risk.limits import EngineLimits
+from pumpgrok.risk.session_kills import SessionKillFileError, read_session_kills
+from pumpgrok.risk.verdicts import (
+    FLAG_CREATOR,
+    FLAG_UNRESOLVED,
+    MintVerdict,
+    VerdictError,
+    format_flags,
+    parse_flags,
+    require_mint_verdict,
+)
 from pumpgrok.tools import ensure_paper_genesis
 from pumpgrok.tools.exec.place import PlaceIn, run_place
 from pumpgrok.tools.market.sol_price import read_sol_price_usdc
@@ -83,12 +95,26 @@ def _require_paper(mode: str) -> None:
 
 
 def human_signer(by: str) -> str:
-    """``human`` or ``human:<name>``. A seat id is not a signature."""
+    """The only accepted signer is the literal ``human``.
+
+    Stored as ``human:human``. A seat id, including ``human:<seat>``, is refused.
+    This is an operator attestation. The CLI cannot cryptographically prove a human.
+    """
     if by == "human":
         return "human:human"
-    if by.startswith("human:") and len(by) > len("human:") and " " not in by:
-        return by
-    raise ApprovalError("not_human", "approved_by must be human or human:<name>, never a seat")
+    raise ApprovalError(
+        "not_human",
+        "approved_by must be --by human, never a seat id; the CLI cannot prove a human",
+    )
+
+
+def human_message_ref(ref: str) -> str:
+    """One token naming the human's message. Empty and seat ids are refused."""
+    if not ref or ref != ref.strip() or any(char.isspace() for char in ref):
+        raise ApprovalError("human_ref", "a --human-msg-ref token is required")
+    if ref == "human" or ref.startswith("bot-") or ref.startswith("human:"):
+        raise ApprovalError("human_ref", "the message reference must not be a seat id")
+    return ref
 
 
 def _ticket_text(store: LedgerStore, ticket_id: str) -> str | None:
@@ -112,6 +138,81 @@ def _verdict_deadline(text: str) -> str:
         if line.startswith("expires "):
             return line.split(" ", 1)[1].strip()
     return ""
+
+
+def ticket_flags(text: str) -> frozenset[str] | None:
+    """Flags line on a drafted ticket. None when the line is missing or bad."""
+    for line in text.splitlines()[1:]:
+        if line.startswith("flags "):
+            try:
+                return parse_flags(line.split(" ", 1)[1].strip())
+            except ValueError:
+                return None
+    return None
+
+
+def _fee_program(flags: frozenset[str]) -> bool:
+    return FLAG_CREATOR in flags or FLAG_UNRESOLVED in flags
+
+
+def _cap_usdc(budget: RiskBudget, flags: frozenset[str]) -> Decimal:
+    return paper_ticket_cap_usdc(
+        bankroll_usdc=budget.paper_bankroll_usdc,
+        fraction=budget.max_trade_fraction,
+        fee_program=_fee_program(flags),
+    )
+
+
+def _require_notional(notional: Decimal, cap: Decimal) -> None:
+    if notional > cap:
+        raise ApprovalError(
+            "size_cap",
+            f"size {notional} USDC exceeds the paper cap {cap} USDC",
+        )
+
+
+def _require_lamports(lamports: int, cap: Decimal, price: Decimal) -> None:
+    capped = trade_lamports_from_usdc(
+        bankroll_usdc=cap, fraction=Decimal("1"), sol_price_usdc=price
+    )
+    if capped is None or lamports > capped:
+        raise ApprovalError(
+            "size_cap",
+            f"size {lamports} lamports exceeds the paper cap {cap} USDC",
+        )
+
+
+def _require_session_clear(path: Path, mint: str) -> None:
+    """Refuse when the mint is session-killed or the registry cannot be read."""
+    try:
+        kills = read_session_kills(path)
+    except SessionKillFileError as exc:
+        raise ApprovalError("session_kill", "session kill registry unreadable") from exc
+    if mint in kills:
+        raise ApprovalError("session_kill", "mint is session-killed")
+
+
+def _require_risk_verdict(
+    store: LedgerStore,
+    mint: str,
+    now: float,
+    *,
+    ticket_flags: frozenset[str] | None = None,
+) -> MintVerdict:
+    try:
+        return require_mint_verdict(store, mint, now, ticket_flags=ticket_flags)
+    except VerdictError as exc:
+        raise ApprovalError(exc.reason, exc.detail) from exc
+
+
+def _price_decimal(text: str) -> Decimal:
+    try:
+        price = Decimal(text)
+    except InvalidOperation as exc:
+        raise ApprovalError("price_unread", "SOL/USDC rate is not a decimal") from exc
+    if price <= 0:
+        raise ApprovalError("price_unread", "SOL/USDC rate is not positive")
+    return price
 
 
 def _human_buy_exists(store: LedgerStore, ticket_id: str) -> bool:
@@ -144,10 +245,17 @@ def draft_ticket(
     slippage_bps: int,
     ts_utc: str,
     budget: RiskBudget,
+    session_kill_path: Path,
+    sol_price_usdc: Decimal | None = None,
     expires_at: str = "",
     mode: str = "paper",
 ) -> str:
-    """Append the ticket phrase. The first line is what the human must repeat."""
+    """Append the ticket phrase. The first line is what the human must repeat.
+
+    A recorded RISK verdict of CLEAR or CONDITIONAL for this mint is required.
+    The size must be within the paper USDC cap. Fee-program creators are at most
+    1 USDC. A session kill refuses the draft.
+    """
     _require_paper(mode)
     if unit not in ("USDC", "SOL"):
         raise ApprovalError("bad_unit", "unit must be USDC or SOL")
@@ -156,14 +264,31 @@ def draft_ticket(
         parsed = parse_trade_phrase(phrase)
     except ValueError as exc:
         raise ApprovalError("bad_phrase", str(exc)) from exc
-    if parsed.ticket_id != ticket_id:
+    if parsed.ticket_id != ticket_id or parsed.mint != mint:
         raise ApprovalError("bad_ticket", "ticket id does not match the phrase")
     if expires_at:
         _parse_deadline(expires_at)
+    now = _parse_deadline(ts_utc)
+    _require_session_clear(session_kill_path, mint)
+    verdict = _require_risk_verdict(store, mint, now)
+    cap = _cap_usdc(budget, verdict.flags)
+    if parsed.unit == "USDC":
+        _require_notional(Decimal(parsed.size_text), cap)
+    else:
+        if sol_price_usdc is None or sol_price_usdc <= 0:
+            raise ApprovalError(
+                "price_unread", "SOL size cannot be checked without a SOL/USDC rate"
+            )
+        _require_notional(Decimal(parsed.size_text) * sol_price_usdc, cap)
+        _require_lamports(lamports_for_phrase(parsed, None), cap, sol_price_usdc)
     ensure_paper_genesis(store, budget)
     if _ticket_text(store, ticket_id) is not None:
         raise ApprovalError("ticket_taken", f"ticket already exists: {ticket_id}")
-    text = phrase if not expires_at else f"{phrase}\nexpires {expires_at}"
+    lines = [phrase]
+    if expires_at:
+        lines.append(f"expires {expires_at}")
+    lines.append(f"flags {format_flags(verdict.flags)}")
+    text = "\n".join(lines)
     store.append(
         ts_utc=ts_utc,
         source="paper",
@@ -197,18 +322,27 @@ async def _quoted_lamports(
     parsed: TradePhrase,
     price_reader: PriceReader | None,
     clock: Clock,
-) -> tuple[int, str, str, str]:
-    if parsed.unit == "SOL":
-        return lamports_for_phrase(parsed, None), "", "", ""
+) -> tuple[int, Decimal, str, str, str]:
+    """Lamports plus the SOL/USDC rate used to prove the USDC cap.
+
+    A SOL phrase still converts from the phrase. The rate is required either
+    way so the 2 USDC cap can be checked. A missing rate refuses.
+    """
     quoted = None if price_reader is None else await price_reader()
     if quoted is None:
         raise ApprovalError("price_unread", "SOL/USDC price read failed")
     price, source = quoted
+    if price <= 0:
+        raise ApprovalError("price_unread", "SOL/USDC price read failed")
     try:
-        lamports = lamports_for_phrase(parsed, price)
+        lamports = (
+            lamports_for_phrase(parsed, None)
+            if parsed.unit == "SOL"
+            else lamports_for_phrase(parsed, price)
+        )
     except ValueError as exc:
         raise ApprovalError("price_unread", "SOL/USDC price read failed") from exc
-    return lamports, format(price, "f"), source, format_ts_utc(clock.now())
+    return lamports, price, format(price, "f"), source, format_ts_utc(clock.now())
 
 
 def _slippage_cap(slippage_bps: int, cap: int) -> None:
@@ -231,15 +365,21 @@ async def record_ticket_approval(
     approval_id: str,
     price_reader: PriceReader | None,
     max_slippage_bps: int,
+    human_msg_ref: str,
+    session_kill_path: Path,
     mode: str = "paper",
     source: str = "paper",
 ) -> ApprovalRecord:
-    """Append one unconsumed human_buy. The phrase is the caller's text, not a generated one."""
+    """Append one unconsumed human_buy. The phrase is the caller's text, not a generated one.
+
+    ``--by human`` plus ``human_msg_ref`` is an attestation. The phrase must
+    match the ticket exactly. The CLI cannot cryptographically prove a human.
+    """
     _require_paper(mode)
     if seat not in CHIEF_SEATS:
         raise ApprovalError("seat_refused", "ticket approve runs as CHIEF")
     signer = human_signer(by)
-    ensure_paper_genesis(store, budget)
+    message_ref = human_message_ref(human_msg_ref)
     text = _ticket_text(store, ticket_id)
     if text is None:
         raise ApprovalError("unknown_ticket", f"unknown ticket {ticket_id}")
@@ -248,16 +388,34 @@ async def record_ticket_approval(
         raise ApprovalError("phrase_mismatch", mismatch)
     now = clock.now()
     _require_window(_verdict_deadline(text), now)
+    flags = ticket_flags(text)
+    if flags is None:
+        raise ApprovalError("verdict_mismatch", "ticket has no RISK flags")
+    try:
+        drafted = parse_trade_phrase(_drafted_phrase(text))
+    except ValueError as exc:
+        raise ApprovalError("bad_phrase", str(exc)) from exc
+    verdict = _require_risk_verdict(store, drafted.mint, now, ticket_flags=flags)
+    _require_session_clear(session_kill_path, verdict.mint)
     if _human_buy_exists(store, ticket_id):
         raise ApprovalError("approval_used", "this ticket already has a human_buy approval")
     try:
         parsed = parse_trade_phrase(phrase)
     except ValueError as exc:
         raise ApprovalError("bad_phrase", str(exc)) from exc
-    if parsed.ticket_id != ticket_id:
+    if parsed.ticket_id != ticket_id or parsed.mint != verdict.mint:
         raise ApprovalError("phrase_mismatch", "ticket mismatch")
     _slippage_cap(parsed.slippage_bps, max_slippage_bps)
-    lamports, rate, rate_source, rate_at = await _quoted_lamports(parsed, price_reader, clock)
+    lamports, price, rate, rate_source, rate_at = await _quoted_lamports(
+        parsed, price_reader, clock
+    )
+    notional = (
+        Decimal(parsed.size_text) if parsed.unit == "USDC" else Decimal(parsed.size_text) * price
+    )
+    cap = _cap_usdc(budget, verdict.flags)
+    _require_notional(notional, cap)
+    _require_lamports(lamports, cap, price)
+    ensure_paper_genesis(store, budget)
     deadline = _verdict_deadline(text)
     expires_at = deadline or format_ts_utc(now + APPROVAL_TTL_S)
     record = ApprovalRecord(
@@ -276,6 +434,11 @@ async def record_ticket_approval(
         rate_source=rate_source,
         rate_at=rate_at,
         expires_at=expires_at,
+        phrase_hash=sha256_text(phrase),
+        ticket_hash=sha256_text(text),
+        human_msg_ref=message_ref,
+        fee_program_creator=verdict.fee_program_creator,
+        fee_program_unresolved=verdict.fee_program_unresolved,
     )
     ts_utc = format_ts_utc(now)
     record_human_approval(store, record, ts_utc=ts_utc, source=source, correlation_id="desk")
@@ -380,6 +543,25 @@ async def place_sniper_buy(
     mint = str(payload.get("mint") or "")
     size_lamports = int(payload.get("size_lamports") or 0)
     slippage = int(payload.get("max_slippage_bps") or 0)
+    flags: set[str] = set()
+    if payload.get("fee_program_creator") is True:
+        flags.add(FLAG_CREATOR)
+    if payload.get("fee_program_unresolved") is True:
+        flags.add(FLAG_UNRESOLVED)
+    bound = frozenset(flags)
+    _require_risk_verdict(store, mint, clock.now(), ticket_flags=bound)
+    price = _price_decimal(str(payload.get("usdc_per_sol_rate") or ""))
+    size_text = str(payload.get("size_text") or "")
+    unit = str(payload.get("size_unit") or "")
+    if not size_text or unit not in ("USDC", "SOL"):
+        raise ApprovalError("size_cap", "approval has no sized phrase")
+    try:
+        notional = Decimal(size_text) if unit == "USDC" else Decimal(size_text) * price
+    except InvalidOperation as exc:
+        raise ApprovalError("size_cap", "approval size is not a decimal") from exc
+    cap = _cap_usdc(budget, bound)
+    _require_notional(notional, cap)
+    _require_lamports(size_lamports, cap, price)
     snap = await price_source.curve(mint)
     if snap is None or snap.s_lamports <= 0 or snap.t_units <= 0:
         raise ApprovalError("curve_unread", "curve reserves unread")
@@ -399,6 +581,7 @@ async def place_sniper_buy(
         acting=acting,
         env=env,
         killswitch_path=killswitch_path,
+        sol_price_usdc=price,
     )
     return outcome
 
@@ -420,9 +603,11 @@ async def _fill(
     acting: str,
     env: Mapping[str, str] | None,
     killswitch_path: Path | None,
+    sol_price_usdc: Decimal,
 ) -> dict[str, Any]:
     ids = IdFactory(clock, make_rng(seed))
     reserves = (snap.s_lamports, snap.t_units)
+    # USDC bankroll cap (2 percent of 100 USDC), not 2 percent of the 10 SOL ledger.
     engine = RiskEngine(
         store=store,
         budget=budget,
@@ -435,7 +620,8 @@ async def _fill(
         session_kill_path=session_kill_path,
         env=env,
         killswitch_path=killswitch_path,
-        usdc_sizing=False,
+        usdc_sizing=True,
+        sol_price_usdc=sol_price_usdc,
     )
     adapter = PaperAdapter(
         store=store,
@@ -458,6 +644,8 @@ async def _fill(
         max_slippage_bps=slippage,
         approval_id=str(payload["id"]),
         correlation_id="desk",
+        fee_program_creator=payload.get("fee_program_creator") is True,
+        fee_program_unresolved=payload.get("fee_program_unresolved") is True,
     )
 
     async def _call() -> dict[str, Any]:

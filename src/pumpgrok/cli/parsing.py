@@ -105,6 +105,27 @@ def _add_risk_chief_rug(verbs: _VerbsAction, mode_option: _Parser) -> None:
     risk_cmd = risk.add_subparsers(dest="cmd", required=True, metavar="RISK")
     risk_audit = risk_cmd.add_parser("audit", help="audit open leads")
     risk_audit.add_argument("--pending", action="store_true", help="audit pending leads only")
+    risk_verdict = risk_cmd.add_parser(
+        "verdict",
+        parents=[mode_option],
+        help="record a RISK mint verdict (risk seat only)",
+    )
+    risk_verdict.add_argument("--mint", required=True, type=_mint, help="mint the verdict covers")
+    risk_verdict.add_argument(
+        "--verdict",
+        required=True,
+        choices=("CLEAR", "CONDITIONAL", "KILL"),
+        help="CLEAR, CONDITIONAL, or KILL",
+    )
+    risk_verdict.add_argument("--expires", required=True, help="UTC ISO-8601 expiry")
+    risk_verdict.add_argument(
+        "--flags",
+        default="none",
+        help="none, or fee_program_creator[,fee_program_unresolved]",
+    )
+    risk_verdict.add_argument(
+        "--seat", default="bot-02-risk", help="bot-02-risk records the verdict"
+    )
     chief = verbs.add_parser("chief", parents=[mode_option], help="chief verbs")
     chief_cmd = chief.add_subparsers(dest="cmd", required=True, metavar="CHIEF")
     chief_cmd.add_parser("pickup", help="route CLEAR/CONDITIONAL briefs to tickets")
@@ -141,7 +162,16 @@ def _add_journal_ticket(verbs: _VerbsAction, mode_option: _Parser) -> None:
     )
     ticket_approve.add_argument("--ticket", required=True, type=_ticket, help="drafted ticket id")
     ticket_approve.add_argument("--phrase", required=True, help="verbatim human approval phrase")
-    ticket_approve.add_argument("--by", required=True, help="human or human:<name>")
+    ticket_approve.add_argument(
+        "--by",
+        required=True,
+        help="must be human; a seat id is refused; this is not a cryptographic proof",
+    )
+    ticket_approve.add_argument(
+        "--human-msg-ref",
+        required=True,
+        help="reference to the human's message; the CLI cannot prove who sent it",
+    )
     ticket_approve.add_argument("--seat", default="chief", help="CHIEF records the human phrase")
     ticket_cmd.add_parser("list", help="list tickets")
 

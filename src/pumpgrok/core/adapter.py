@@ -48,6 +48,10 @@ class OrderRequest(BaseModel):
     quote_id: str | None = None
     exit_reason: ExitRuleReason | None = None
     correlation_id: str
+    # True when the curve creator account is the pump fees program, resolved or not.
+    fee_program_creator: bool = False
+    # True when that creator's launcher could not be resolved. Kept beside the
+    # creator flag: unresolved stays fail-closed in the safety verdict.
     fee_program_unresolved: bool = False
 
     @model_validator(mode="after")

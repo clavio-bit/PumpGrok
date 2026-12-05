@@ -146,6 +146,11 @@ class _BatchStagesMixin:
                 "exit_rule_id": approval.exit_rule_id or "",
                 "raw_message": approval.raw_message,
                 "consumed": True,
+                "phrase_hash": approval.phrase_hash,
+                "ticket_hash": approval.ticket_hash,
+                "human_msg_ref": approval.human_msg_ref,
+                "fee_program_creator": approval.fee_program_creator,
+                "fee_program_unresolved": approval.fee_program_unresolved,
             },
         }
         return consume_key, [row]
