@@ -27,6 +27,7 @@ from pumpgrok.ledger.store import LedgerStore
 from pumpgrok.replay.clock import WallClock
 from pumpgrok.risk.killswitch import killswitch_file
 from pumpgrok.risk.session_kills import session_kill_path
+from pumpgrok.risk.verdicts import VerdictError, canonical_expiry, parse_flags, record_risk_verdict
 
 
 def _live(verb: str) -> int:
@@ -59,6 +60,12 @@ def draft_ticket_cli(args: argparse.Namespace, settings: Settings) -> int:
         return _tool_error(verb, "bad_phrase", "ticket and mint are required")
     if args.unit is None or args.slippage_bps is None:
         return _tool_error(verb, "bad_phrase", "size, unit and slippage-bps are required together")
+    sol_price = None
+    if args.unit == "SOL":
+        quoted = asyncio.run(read_quoted_rate(settings.jupiter.quote_url))
+        if quoted is None:
+            return _tool_error(verb, "price_unread", "SOL/USDC price read failed")
+        sol_price = quoted[0]
     store = LedgerStore(str(PAPER_LEDGER_PATH))
     try:
         phrase = draft_ticket(
@@ -70,6 +77,8 @@ def draft_ticket_cli(args: argparse.Namespace, settings: Settings) -> int:
             slippage_bps=int(args.slippage_bps),
             ts_utc=WallClock().utc_iso(),
             budget=settings.risk,
+            session_kill_path=session_kill_path(settings.safety.session_kill_file),
+            sol_price_usdc=sol_price,
             expires_at=args.verdict_expires or "",
             mode="paper",
         )
@@ -107,6 +116,8 @@ def approve_ticket(args: argparse.Namespace, settings: Settings) -> int:
                 approval_id=new_approval_id(clock, settings.replay.seed),
                 price_reader=_reader,
                 max_slippage_bps=settings.limits.max_slippage_bps,
+                human_msg_ref=args.human_msg_ref,
+                session_kill_path=session_kill_path(settings.safety.session_kill_file),
                 mode="paper",
             )
         )
@@ -126,6 +137,11 @@ def approve_ticket(args: argparse.Namespace, settings: Settings) -> int:
                 "usdc_per_sol_rate": record.usdc_per_sol_rate,
                 "rate_source": record.rate_source,
                 "expires_at": record.expires_at,
+                "phrase_hash": record.phrase_hash,
+                "ticket_hash": record.ticket_hash,
+                "human_msg_ref": record.human_msg_ref,
+                "fee_program_creator": record.fee_program_creator,
+                "fee_program_unresolved": record.fee_program_unresolved,
             }
         ),
     )
@@ -179,5 +195,40 @@ def exec_verb(args: argparse.Namespace, settings: Settings) -> int:
                 "size_lamports": outcome.get("size_lamports"),
             }
         ),
+    )
+    return EXIT_OK
+
+
+def record_verdict_cli(args: argparse.Namespace, settings: Settings) -> int:
+    """RISK records one mint verdict. Other seats and live mode are refused."""
+    verb = "risk verdict"
+    if settings.effective_mode != "paper":
+        return _live(verb)
+    clock = WallClock()
+    store = LedgerStore(str(PAPER_LEDGER_PATH))
+    try:
+        try:
+            flags = parse_flags(str(args.flags))
+            expires = canonical_expiry(str(args.expires))
+        except ValueError as exc:
+            return _refusal(verb, ApprovalError("bad_flags", str(exc)))
+        line = record_risk_verdict(
+            store,
+            mint=str(args.mint),
+            verdict=str(args.verdict),
+            flags=flags,
+            at=clock.utc_iso(),
+            expires=expires,
+            seat=str(args.seat),
+            budget=settings.risk,
+            mode="paper",
+        )
+    except VerdictError as exc:
+        return _refusal(verb, ApprovalError(exc.reason, exc.detail))
+    finally:
+        store.close()
+    _say(
+        sys.stdout,
+        json.dumps({"ok": True, "mint": args.mint, "verdict": args.verdict, "line": line}),
     )
     return EXIT_OK

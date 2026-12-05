@@ -96,6 +96,31 @@
       "default": "",
       "title": "Expires At",
       "type": "string"
+    },
+    "phrase_hash": {
+      "default": "",
+      "title": "Phrase Hash",
+      "type": "string"
+    },
+    "ticket_hash": {
+      "default": "",
+      "title": "Ticket Hash",
+      "type": "string"
+    },
+    "human_msg_ref": {
+      "default": "",
+      "title": "Human Msg Ref",
+      "type": "string"
+    },
+    "fee_program_creator": {
+      "default": false,
+      "title": "Fee Program Creator",
+      "type": "boolean"
+    },
+    "fee_program_unresolved": {
+      "default": false,
+      "title": "Fee Program Unresolved",
+      "type": "boolean"
     }
   },
   "required": [

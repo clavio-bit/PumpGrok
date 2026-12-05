@@ -7,6 +7,7 @@ import hashlib
 import json
 import random
 from decimal import Decimal
+from pathlib import Path
 
 import httpx
 from pydantic import SecretStr
@@ -14,6 +15,8 @@ from pydantic import SecretStr
 from pumpgrok.config.settings import SafetyThresholds
 from pumpgrok.replay.clock import FixtureClock
 from pumpgrok.risk.session_kills import append_session_kill
+from pumpgrok.tools.onchain.curve_accounts import bonding_curve_address
+from pumpgrok.tools.onchain.curve_layout import decode_curve_account_base64
 from pumpgrok.tools.onchain.fee_creator import (
     FEE_PROGRAM_FLAG,
     PUMP_FEES_PROGRAM_ID,
@@ -219,12 +222,14 @@ def _rpc(handler) -> RpcClient:
     )
 
 
-async def test_not_a_create_and_non_system_signer_and_cap_are_unresolved() -> None:
+async def test_not_a_create_and_non_system_signer_and_cap_are_unresolved() -> None:  # noqa: C901
     def not_create(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         method = body["method"]
-        if method == "getSignaturesForAddress":
-            result: object = [{"signature": "oldest", "slot": 1}]
+        if method == "getAccountInfo":
+            result = {"value": None}
+        elif method == "getSignaturesForAddress":
+            result = [{"signature": "oldest", "slot": 1}]
         elif method == "getTransaction":
             result = {
                 "meta": {"err": None, "logMessages": []},
@@ -278,9 +283,12 @@ async def test_not_a_create_and_non_system_signer_and_cap_are_unresolved() -> No
 
     def capped(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        if body["method"] != "getSignaturesForAddress":
+        if body["method"] == "getAccountInfo":
+            result: object = {"value": None}
+        elif body["method"] == "getSignaturesForAddress":
+            result = [{"signature": f"s{i}", "slot": i} for i in range(2)]
+        else:
             raise AssertionError(body["method"])
-        result = [{"signature": f"s{i}", "slot": i} for i in range(2)]
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
 
     hit = await resolve_launcher(
@@ -402,8 +410,167 @@ async def test_resolved_launcher_is_passed_with_the_flag(monkeypatch) -> None:
     assert first.history is not None and second.history is not None
     assert first.history["creator_flag"] == f"{FEE_PROGRAM_FLAG}; launcher = {LAUNCHER}"
     assert first.history["creator_flag"] == second.history["creator_flag"]
+    assert first.history["fee_program_creator"] is True
+    assert first.history["fee_program_unresolved"] is False
     assert check_deployer_history(first.history).status == "pass"
 
 
 def test_thresholds_object_is_unchanged_for_the_normal_path() -> None:
     assert SafetyThresholds().deployer_warn_launches == 3.0
+
+
+COKE_LAUNCHER = "gVDXhoGbePACvSqN7CZBtQXFW9eyJwsgudPEwSydAkx"
+COKE_FAILED_PAYER = "7sNoGcoS11111111111111111111111111111111"
+_FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "rpc" / "fee_program" / "coke.json"
+_CURVE = (
+    Path(__file__).resolve().parents[2] / "fixtures" / "rpc" / "bonding_curve" / "aumeme_curve.json"
+)
+
+
+def _coke_fixture() -> dict[str, object]:
+    return json.loads(_FIXTURE.read_text(encoding="utf-8"))
+
+
+def _curve_account() -> dict[str, object]:
+    raw = json.loads(_CURVE.read_text(encoding="utf-8"))
+    account = raw["account"]
+    assert isinstance(account, dict)
+    return account
+
+
+def _failed_create(mint: str, payer: str) -> dict[str, object]:
+    tx = _create_tx(mint, payer)
+    meta = tx["meta"]
+    assert isinstance(meta, dict)
+    meta["err"] = {"InstructionError": [0, "Custom"]}
+    return tx
+
+
+async def test_coke_creation_slot_ignores_the_failed_fee_payer(monkeypatch, tmp_path) -> None:
+    """The launcher is the successful CREATE fee payer, not the failed transaction."""
+    spec = _coke_fixture()
+    launcher = str(spec["launcher"])
+    failed_payer = str(spec["failed_fee_payer"])
+    assert launcher == COKE_LAUNCHER
+    assert failed_payer.startswith("7sNoGcoS")
+    account = _curve_account()
+    value = account["value"]
+    assert isinstance(value, dict)
+    state = decode_curve_account_base64(value["data"])
+    slot = state.created_at_slot
+    assert slot > 0
+    curve = bonding_curve_address(MINT)
+    block = {"transactions": [_failed_create(MINT, failed_payer), _create_tx(MINT, launcher)]}
+
+    async def _history(*_args, **_kwargs):
+        return {
+            "tokens_seen": 1,
+            "rugs": 0,
+            "fail_window_launches": 0,
+            "mints": [MINT],
+            "subject_create_seen": True,
+            "truncated": False,
+            "rpc_errors": 0,
+            "unparsed_creates": 0,
+        }
+
+    monkeypatch.setattr("pumpgrok.tools.onchain.fee_creator.run_deployer_history", _history)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "api-key=" not in str(request.url).lower()
+        assert request.url.query == b""
+        assert request.headers.get("x-api-key") == "fee-test-key"
+        body = json.loads(request.content.decode("utf-8"))
+        method, params = body["method"], body["params"]
+        if method == "getAccountInfo" and params[0] == curve:
+            result: object = account
+        elif method == "getAccountInfo" and params[0] == launcher:
+            result = _account(SYSTEM)
+        elif method == "getBlock":
+            assert params[0] == slot
+            result = block
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    rpc = RpcClient(
+        ["https://mainnet.helius-rpc.com"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        FixtureClock(start=START),
+        random.Random(1),
+        api_key=SecretStr("fee-test-key"),
+        api_key_hosts=["mainnet.helius-rpc.com"],
+    )
+    found = await resolve_launcher(
+        rpc,
+        MINT,
+        program_id=PUMP_FEES_PROGRAM_ID,
+        index=None,
+        page_limit=10,
+        page_budget=2,
+        fail_launches=10,
+        fail_window_days=1,
+        fail_rugs=1,
+    )
+    assert found.resolved is True
+    assert found.launcher == launcher
+    assert found.launcher != failed_payer
+    assert found.history is not None
+    assert found.history["fee_program_creator"] is True
+    path = tmp_path / "kills.jsonl"
+    path.write_text("", encoding="utf-8")
+    rows = _gates(top10_concentration="warn", bundler_cluster="blind")
+    assert _apply_fee_program("CLEAR", rows, MINT, str(path), "paper") == "KILL"
+
+
+async def test_failed_signature_is_skipped_and_the_block_miss_falls_back() -> None:
+    """No creation slot: the oldest failed signature is not the fee payer."""
+    spec = _coke_fixture()
+    launcher = str(spec["launcher"])
+    failed_payer = str(spec["failed_fee_payer"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        if method == "getAccountInfo":
+            address = body["params"][0]
+            if address == launcher:
+                result: object = _account(SYSTEM)
+            else:
+                result = {"value": None}
+        elif method == "getSignaturesForAddress":
+            address = body["params"][0]
+            if address == MINT:
+                result = [
+                    {"signature": "newer-create", "slot": 2, "err": None},
+                    {
+                        "signature": "older-failed",
+                        "slot": 1,
+                        "err": {"InstructionError": [0, "Custom"]},
+                    },
+                ]
+            else:
+                result = []
+        elif method == "getTransaction":
+            assert body["params"][0] == "newer-create"
+            result = _create_tx(MINT, launcher)
+        elif method == "getSlot":
+            result = 10_000_000
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    found = await resolve_launcher(
+        _rpc(handler),
+        MINT,
+        program_id=PUMP_FEES_PROGRAM_ID,
+        index=None,
+        page_limit=10,
+        page_budget=2,
+        fail_launches=10,
+        fail_window_days=1,
+        fail_rugs=1,
+    )
+    assert found.launcher == launcher
+    assert found.launcher != failed_payer
+    assert found.reason == "subject CREATE missing"

@@ -16,6 +16,28 @@ from pumpgrok.core.units import LAMPORTS_PER_SOL, sol_to_lamports
 # Operator risk-limits note, 2026-11-19.
 DEFAULT_PAPER_BANKROLL_USDC = Decimal("100")
 DEFAULT_PER_TRADE_FRACTION = Decimal("0.02")
+# Fee-program creators are capped at 1 USDC even when the bankroll cap is larger.
+FEE_PROGRAM_CAP_USDC = Decimal("1")
+
+
+def paper_ticket_cap_usdc(
+    *,
+    bankroll_usdc: Decimal,
+    fraction: Decimal,
+    fee_program: bool,
+) -> Decimal:
+    """Paper per-ticket hard cap in USDC.
+
+    The ordinary cap is ``bankroll_usdc * fraction`` (100 USDC times 0.02 is
+    2 USDC). A pump fee-program creator is at most 1 USDC, and never more
+    than the ordinary cap.
+    """
+    cap = bankroll_usdc * fraction
+    if cap < 0:
+        return Decimal("0")
+    if fee_program and cap > FEE_PROGRAM_CAP_USDC:
+        return FEE_PROGRAM_CAP_USDC
+    return cap
 
 
 def trade_lamports_from_usdc(

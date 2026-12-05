@@ -72,7 +72,9 @@ FLOOR_HALTED_DAILY = "FLOOR HALTED " + chr(0x2013) + " DAILY LOSS LIMIT"
 #: A RISK KILL verdict on a mint, recorded by the RISK seat as a ledger
 #: ``JournalNote`` with ``note_kind == "verdict"`` and this text shape.
 #: A killed mint refuses buys desk-wide for the session; sells still pass.
-KILL_VERDICT_RE = re.compile(r"^RISK verdict=KILL mint=(?P<mint>\S+)(?:\s+reason=.*)?$")
+# Any suffix still kills. The structured record
+# ``RISK verdict=KILL mint=... at=... expires=... flags=...`` must match too.
+KILL_VERDICT_RE = re.compile(r"^RISK verdict=KILL mint=(?P<mint>\S+)(?:\s+\S.*)?$")
 
 
 _RECHECK_STEPS: frozenset[str] = frozenset(

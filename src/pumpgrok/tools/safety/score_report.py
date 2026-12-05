@@ -130,6 +130,9 @@ class ScoreReportOut(ToolOutput):
     failed_required_checks: list[str] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
     creator_flag: str | None = None
+    # True for every pump fee-program creator, whether or not the launcher resolved.
+    fee_program_creator: bool = False
+    fee_program_unresolved: bool = False
     thresholds_used: dict[str, float] = Field(default_factory=dict)
 
 
@@ -485,9 +488,12 @@ def _owner_history(owner: str, *, unresolved: str | None = None) -> dict[str, An
     row["rugs"] = 0
     row["fail_window_launches"] = 0
     if unresolved is not None:
+        row["fee_program_creator"] = True
         row["fee_program_unresolved"] = True
         row["unresolved_reason"] = unresolved
         row["creator_flag"] = FEE_PROGRAM_FLAG
+    elif owner == "fees":
+        row["fee_program_creator"] = True
     return row
 
 
@@ -1047,6 +1053,12 @@ async def run_score_report(
         "evidence": [e.model_dump() for e in evidence],
         "thresholds_used": {k: float(getattr(active, k)) for k in _KNOWN_THRESHOLD_KEYS},
         "creator_flag": creator_flag,
+        "fee_program_creator": bool(
+            readings.dep is not None and readings.dep.get("fee_program_creator") is True
+        ),
+        "fee_program_unresolved": bool(
+            readings.dep is not None and readings.dep.get("fee_program_unresolved") is True
+        ),
         "meta": meta_now(
             SOLANA_RPC_SOURCE,
             inp.correlation_id or (str(a) if (a := ambient_correlation()) else None),

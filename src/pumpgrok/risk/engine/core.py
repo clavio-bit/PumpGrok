@@ -256,6 +256,11 @@ class RiskEngine(_EngineSteps):
                     rate_source=str(payload.get("rate_source") or ""),
                     rate_at=str(payload.get("rate_at") or ""),
                     expires_at=str(payload.get("expires_at") or ""),
+                    phrase_hash=str(payload.get("phrase_hash") or ""),
+                    ticket_hash=str(payload.get("ticket_hash") or ""),
+                    human_msg_ref=str(payload.get("human_msg_ref") or ""),
+                    fee_program_creator=payload.get("fee_program_creator") is True,
+                    fee_program_unresolved=payload.get("fee_program_unresolved") is True,
                 )
             except ValueError:
                 continue
