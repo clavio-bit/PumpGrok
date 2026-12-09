@@ -43,10 +43,22 @@ The fee-program flags are derived. A creator account owned by
 `pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ` sets `fee_program_creator`.
 `fee_program_unresolved` is kept when a safety report already recorded it.
 `--flags` may add `fee_program_creator` or `fee_program_unresolved`. It
-cannot clear either. Create, approve, and place each re-read the creator
-owner, so a verdict stored with `flags=none` still hits the 1 USDC cap when
-the creator is the fee program. An unreadable creator refuses the verdict
-and the ticket.
+cannot clear either. A fee-program creator is at most CONDITIONAL:
+`risk verdict --verdict CLEAR` is refused when that flag is set. Create,
+approve, and place each re-read the creator owner, so a verdict stored with
+`flags=none` still hits the 1 USDC cap when the creator is the fee program.
+The owner must be System or the pump fee program. Any other owner is refused
+at ticket create, ticket approve, and exec place. An unreadable creator
+refuses the verdict and the ticket. HTTP 429 on that read is retried with
+backoff and `Retry-After`. The key stays in the `X-Api-Key` header.
+
+CLEAR and CONDITIONAL also require a finished read of creator sells and
+sweeps, the creator's SOL-funder cluster, and the bonding-curve drawdown
+from its real SOL peak. A FAIL or BLIND refuses the verdict. A WARN caps it
+at CONDITIONAL. The real SOL reserve is stored on the verdict line. Ticket
+approve and exec place read the curve again and refuse when the fresh check
+is FAIL or BLIND, or when the reserve has fallen at least 50 percent since
+the verdict.
 
 ## 1. CHIEF drafts the ticket
 

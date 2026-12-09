@@ -24,7 +24,7 @@ from pydantic import SecretStr
 from pumpgrok.core.errors import DataStale
 from pumpgrok.core.tool import RetryPolicy
 from pumpgrok.replay.clock import WallClock
-from pumpgrok.tools.onchain.rpc import RpcClient, RpcError, _SeededWait
+from pumpgrok.tools.onchain.rpc import RpcClient, RpcError, _BudgetedWait, _RateLimited, _SeededWait
 from pumpgrok.tools.safety.score_report import ScoreReportIn, run_score_report
 
 TINY = RetryPolicy(attempts=3, base_s=0.01, max_s=0.02)
@@ -151,6 +151,43 @@ async def test_malformed_first_endpoint_fails_over_to_good() -> None:
 
     rpc = _rpc(handler, endpoints=("https://rpc.invalid/a", "https://rpc.invalid/b"))
     assert await rpc.call("getFoo", []) == "recovered"
+
+
+async def test_http_429_honours_retry_after_then_succeeds() -> None:
+    """A 429 waits on Retry-After inside one logical call. The key stays in the header."""
+    calls = 0
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        seen.append(request.headers.get("x-api-key", ""))
+        assert "api-key" not in str(request.url).lower()
+        assert "s3cret" not in str(request.url)
+        if calls < 3:
+            return httpx.Response(429, headers={"Retry-After": "0.01"}, json={"error": "slow"})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": "after-429"})
+
+    policy = RetryPolicy(attempts=3, base_s=0.001, max_s=0.05)
+    rpc = _rpc(handler, api_key=SecretStr("s3cret"), retry=policy)
+    with rpc.request_budget(1):
+        assert await rpc.call("getAccountInfo", ["mint"]) == "after-429"
+    assert calls == 3
+    assert seen == ["s3cret", "s3cret", "s3cret"]
+
+
+def test_budgeted_wait_uses_retry_after_inside_the_cap() -> None:
+    wait = _BudgetedWait(random.Random(0), base=0.001, cap=0.05)
+
+    class _Outcome:
+        def exception(self) -> _RateLimited:
+            return _RateLimited(0.04)
+
+    paused = wait(types.SimpleNamespace(attempt_number=1, outcome=_Outcome()))
+    assert paused == 0.04
+    capped = _BudgetedWait(random.Random(0), base=0.001, cap=0.02)
+    limited = capped(types.SimpleNamespace(attempt_number=1, outcome=_Outcome()))
+    assert limited <= 0.04
 
 
 async def test_api_key_travels_in_header_only() -> None:

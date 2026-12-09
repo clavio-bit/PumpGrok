@@ -43,6 +43,8 @@ from pumpgrok.tools._common import SOLANA_RPC_SOURCE, MintStr, meta_now, utcnow
 from pumpgrok.tools.market.liquidity import LiquidityIn, run_liquidity
 from pumpgrok.tools.onchain.authorities_tool import AuthoritiesIn, run_authorities
 from pumpgrok.tools.onchain.bundler import run_bundler_check
+from pumpgrok.tools.onchain.creator_flow import run_creator_flow_check
+from pumpgrok.tools.onchain.curve_drawdown import run_curve_drawdown_check
 from pumpgrok.tools.onchain.curve_layout import CurveDecodeError, decode_curve_account_base64
 from pumpgrok.tools.onchain.deployer_history import DeployerHistoryIn, run_deployer_history
 from pumpgrok.tools.onchain.fee_creator import (
@@ -51,6 +53,7 @@ from pumpgrok.tools.onchain.fee_creator import (
     creator_kind,
     resolve_launcher,
 )
+from pumpgrok.tools.onchain.funder_cluster import run_funder_cluster_check
 from pumpgrok.tools.onchain.helius_creates import DEFAULT_INDEX_BASE, CreateIndexConfig
 from pumpgrok.tools.onchain.holder_exclusions import run_concentration
 from pumpgrok.tools.onchain.lp_status import LpStatusIn, run_lp_status
@@ -83,6 +86,7 @@ from pumpgrok.tools.safety.provider import paid_rpc_provider_recorded
 
 _WARN_PENALTY = Decimal(10)
 _FAIL_PENALTY = Decimal(25)
+_FLOW_IDS = frozenset({"creator_flow", "funder_cluster", "curve_drawdown"})
 
 _KNOWN_THRESHOLD_KEYS = tuple(SafetyThresholds.model_fields)
 
@@ -196,12 +200,27 @@ _LOWER_IS_STRICTER: frozenset[str] = frozenset(
         "bundler_funder_page_budget",
         "deployer_index_page_limit",
         "deployer_index_page_budget",
+        "creator_sell_fail_supply_pct",
+        "creator_sweep_fail_wallets",
+        "creator_sweep_fail_supply_pct",
+        "creator_sweep_warn_wallets",
+        "creator_sweep_warn_supply_pct",
+        "funder_cluster_warn_supply_pct",
+        "funder_cluster_fail_supply_pct",
+        "curve_drawdown_warn_pct",
+        "curve_drawdown_fail_pct",
+        "flow_sig_page_limit",
+        "flow_sig_page_budget",
+        "funder_wallet_cap",
+        "funder_page_limit",
+        "funder_page_budget",
     }
 )
 
 # Logical RPC calls for one score. Cache hits do not spend this. The deployer
 # scan and the bundler window stay inside the cap; top-10 is read first.
-REPORT_REQUEST_BUDGET = 160
+# The creator, funder, and curve walks share this cap with the deployer and bundler scans.
+REPORT_REQUEST_BUDGET = 240
 
 
 def _stricter(key: str, configured: float, requested: float) -> float:
@@ -367,7 +386,8 @@ async def _read_all(
         if "lp_status" in needed
         else None
     )
-    creator = await _resolve_creator(inp, rpc, lp) if "deployer_history" in needed else inp.creator
+    need_creator = "deployer_history" in needed or bool(needed & _FLOW_IDS)
+    creator = await _resolve_creator(inp, rpc, lp) if need_creator else inp.creator
     dep = (
         await _deployer_reading(
             inp,
@@ -755,11 +775,16 @@ def _apply_paper_caps(
     Bundler BLIND is at most CONDITIONAL, and only when honeypot, lp_status
     and liquidity_depth are live passes. Otherwise that BLIND is KILL.
     A deployer_history WARN is at most CONDITIONAL.
+    A WARN on creator flow, the funder cluster, or curve drawdown is at most
+    CONDITIONAL. A FAIL or BLIND on those required ids is KILL.
     """
     if verdict == "KILL":
         return verdict
     if _status(rows, "deployer_history") == "warn":
         verdict = _cap_clear(verdict)
+    for check_id in _FLOW_IDS:
+        if _status(rows, check_id) == "warn":
+            verdict = _cap_clear(verdict)
     bundler = _status(rows, "bundler_cluster")
     if bundler == "fail":
         return _cap_clear(verdict)
@@ -883,6 +908,91 @@ async def _append_bundler(
     )
 
 
+def _launchers_from(dep: dict[str, Any] | None) -> list[str]:
+    """Launcher wallet named on a fee-program history row, if the scan resolved one."""
+    if dep is None:
+        return []
+    flag = dep.get("creator_flag")
+    if not isinstance(flag, str) or "launcher = " not in flag:
+        return []
+    wallet = flag.split("launcher = ", 1)[1].split(";", 1)[0].strip()
+    return [wallet] if wallet else []
+
+
+def _flow_blind(check_id: CheckId, reason: str) -> CheckResult:
+    return CheckResult(
+        id=check_id,
+        status="blind",
+        value=None,
+        threshold=None,
+        weight=Decimal(0),
+        reason=reason,
+    )
+
+
+async def _append_flow(
+    inp: ScoreReportIn,
+    wanted: set[str],
+    rows: list[CheckResult],
+    evidence: list[Evidence],
+    *,
+    rpc: RpcClient,
+    thresholds: SafetyThresholds,
+    readings: _Readings,
+) -> None:
+    """Creator sell, funder cluster, and curve drawdown. A failed read is BLIND."""
+    asked = [check_id for check_id in CHECK_IDS if check_id in _FLOW_IDS and check_id in wanted]
+    if not asked:
+        return
+    dep = readings.dep
+    unresolved = bool(dep is not None and dep.get("fee_program_unresolved") is True)
+    creator = readings.creator or inp.creator
+    launchers = _launchers_from(dep if isinstance(dep, dict) else None)
+    stamped = utcnow(rpc.clock)
+    try:
+        if "creator_flow" in asked:
+            rows.append(
+                await run_creator_flow_check(
+                    mint=inp.mint,
+                    curve_account=inp.curve_account,
+                    creator=creator,
+                    launchers=launchers,
+                    unresolved=unresolved,
+                    rpc=rpc,
+                    thresholds=thresholds,
+                )
+            )
+        if "funder_cluster" in asked:
+            rows.append(
+                await run_funder_cluster_check(
+                    mint=inp.mint,
+                    curve_account=inp.curve_account,
+                    creator=creator,
+                    launchers=launchers,
+                    unresolved=unresolved,
+                    rpc=rpc,
+                    thresholds=thresholds,
+                )
+            )
+        if "curve_drawdown" in asked:
+            draw = await run_curve_drawdown_check(
+                mint=inp.mint,
+                curve_account=inp.curve_account,
+                rpc=rpc,
+                thresholds=thresholds,
+            )
+            rows.append(draw.result)
+    except (DataStale, RpcError):
+        present = {row.id for row in rows}
+        for check_id in asked:
+            if check_id not in present:
+                rows.append(_flow_blind(check_id, "flow history unreadable"))
+    for check_id in asked:
+        evidence.append(
+            Evidence(check=check_id, source=SOLANA_RPC_SOURCE, slot=None, fetched_at=stamped)
+        )
+
+
 async def _append_honeypot(
     inp: ScoreReportIn,
     runnable: list[CheckId],
@@ -916,6 +1026,9 @@ _FEE_GATES = (
     "liquidity_depth",
     "top10_concentration",
     "bundler_cluster",
+    "creator_flow",
+    "funder_cluster",
+    "curve_drawdown",
 )
 
 
@@ -1033,6 +1146,9 @@ async def run_score_report(
             intended_lamports=intended,
         )
         await _append_bundler(inp, wanted, rows, evidence, rpc=rpc, thresholds=active)
+        await _append_flow(
+            inp, wanted, rows, evidence, rpc=rpc, thresholds=active, readings=readings
+        )
     rows.extend(_advisory_rows(wanted, evidence, rpc.clock))
     creator_flag = None
     if readings.dep is not None and isinstance(readings.dep.get("creator_flag"), str):

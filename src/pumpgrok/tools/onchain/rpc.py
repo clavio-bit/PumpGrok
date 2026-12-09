@@ -88,7 +88,42 @@ class _BadBody(Exception):
 
 
 class _RateLimited(Exception):
-    """JSON-RPC rate-limit code. Retried like HTTP 429. Carries no URL or body."""
+    """HTTP 429 or a JSON-RPC rate-limit code. Retried. Carries no URL or body."""
+
+    def __init__(self, retry_after_s: float = 0.0) -> None:
+        super().__init__("rate limited")
+        self.retry_after_s = retry_after_s if retry_after_s > 0 else 0.0
+
+
+def _retry_after_seconds(headers: Any) -> float:
+    """Delta-seconds ``Retry-After``. A date or a bad value waits on the backoff."""
+    raw = headers.get("retry-after") if headers is not None else None
+    if not isinstance(raw, str):
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    if value <= 0:
+        return 0.0
+    return value
+
+
+class _BudgetedWait:
+    """Seeded backoff, raised to a ``Retry-After`` delay and capped by the policy."""
+
+    def __init__(
+        self, rng: random.Random, base: float = 0.1, factor: float = 2.0, cap: float = 5.0
+    ) -> None:
+        self._seeded = _SeededWait(rng, base, factor, cap)
+        self._cap = cap
+
+    def __call__(self, retry_state: Any) -> float:
+        seeded = self._seeded(retry_state)
+        outcome = getattr(retry_state, "outcome", None)
+        exc = outcome.exception() if outcome is not None else None
+        after = float(getattr(exc, "retry_after_s", 0.0) or 0.0)
+        return max(seeded, min(after, self._cap))
 
 
 class _RetriableRpc(Exception):
@@ -334,6 +369,8 @@ class RpcClient:
         budget = _CALL_BUDGET.get()
         if budget is not None:
             budget.http_posts += 1
+        if resp.status_code == 429:
+            raise _RateLimited(_retry_after_seconds(resp.headers))
         resp.raise_for_status()
         try:
             data = resp.json()
@@ -381,7 +418,7 @@ class RpcClient:
             try:
                 async for attempt in AsyncRetrying(
                     sleep=self._clock.sleep,
-                    wait=_SeededWait(self._rng, base=self._retry.base_s, cap=self._retry.max_s),
+                    wait=_BudgetedWait(self._rng, base=self._retry.base_s, cap=self._retry.max_s),
                     stop=stop_after_attempt(self._retry.attempts),
                     retry=retry_if_exception(_retriable_rpc_error),
                     reraise=True,

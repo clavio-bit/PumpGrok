@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from pumpgrok.cli import main
+from pumpgrok.tools.onchain.curve_accounts import bonding_curve_address
 
 MINT = "8r3FDeVYT8jqxd4FeAoGwgGGrJ8aLYVih4cjrGaHpump"
 MINT_B = "7KUy5nbNhwfxJKMLZFJG9rKAkDR9T8M9UQTQHdAmpump"
@@ -87,11 +88,31 @@ def test_cli_fee_program_cap_and_human_gate(
     monkeypatch.setattr("pumpgrok.cli.verbs_exec.read_quoted_rate", _rate)
     account = _curve()
 
+    curves = {bonding_curve_address(MINT), bonding_curve_address(MINT_B)}
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert "api-key" not in str(request.url).lower()
+        assert "x-api-key" not in str(request.url).lower()
         body = json.loads(request.content.decode("utf-8"))
-        assert body["method"] == "getAccountInfo"
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": account})
+        method = body["method"]
+        params = body["params"]
+        if method == "getAccountInfo" and params[0] in curves:
+            result: object = account
+        elif method == "getAccountInfo":
+            result = {"context": {"slot": 1}, "value": None}
+        elif method == "getSignaturesForAddress":
+            result = [{"signature": "flat1", "slot": 1, "err": None}]
+        elif method == "getTransaction":
+            result = {
+                "slot": 1,
+                "meta": {"err": None, "logMessages": [], "innerInstructions": []},
+                "transaction": {"message": {"accountKeys": [], "instructions": []}},
+            }
+        elif method == "getTokenSupply":
+            result = {"value": {"amount": "1000000000000000", "decimals": 6}}
+        else:
+            raise AssertionError(method)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
 
     client_cls = httpx.AsyncClient
 
@@ -142,7 +163,7 @@ def test_cli_fee_program_cap_and_human_gate(
     assert code == 1
     assert payload["code"] == "seat_refused"
 
-    assert _verdict(MINT, flags="fee_program_creator") == 0
+    assert _verdict(MINT, verdict="CONDITIONAL", flags="fee_program_creator") == 0
     code, payload = _run(
         [
             "ticket",
@@ -251,7 +272,7 @@ def test_cli_fee_program_cap_and_human_gate(
     assert int(placed["size_lamports"]) == 10_000_000
 
     time.sleep(0.01)
-    assert _verdict(MINT_B, flags="fee_program_creator") == 0
+    assert _verdict(MINT_B, verdict="CONDITIONAL", flags="fee_program_creator") == 0
     code, blocked = _run(
         [
             "ticket",

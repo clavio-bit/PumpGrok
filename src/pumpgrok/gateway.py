@@ -18,6 +18,7 @@ from typing import Any
 
 import httpx
 
+from pumpgrok.config.settings import SafetyThresholds
 from pumpgrok.core.approvals import (
     ApprovalRecord,
     TradePhrase,
@@ -47,6 +48,7 @@ from pumpgrok.risk.verdicts import (
     MintVerdict,
     VerdictError,
     format_flags,
+    latest_mint_verdict,
     parse_flags,
     require_mint_verdict,
 )
@@ -54,9 +56,11 @@ from pumpgrok.tools import ensure_paper_genesis
 from pumpgrok.tools.exec.place import PlaceIn, run_place
 from pumpgrok.tools.market.sol_price import read_sol_price_usdc
 from pumpgrok.tools.onchain.curve_accounts import bonding_curve_address
+from pumpgrok.tools.onchain.curve_drawdown import fresh_drawdown_problem
 from pumpgrok.tools.onchain.curve_layout import CurveDecodeError, decode_curve_account_base64
 from pumpgrok.tools.onchain.fee_creator import PUMP_FEES_PROGRAM_ID, read_curve_creator_owner
-from pumpgrok.tools.onchain.pumpswap_pda import PdaError
+from pumpgrok.tools.onchain.flow_gate import assess_verdict_flow
+from pumpgrok.tools.onchain.pumpswap_pda import PdaError as CurvePdaError
 from pumpgrok.tools.onchain.rpc import RpcClient, RpcError
 
 CHIEF_SEATS = frozenset({"chief", "desk", "bot-00-chief"})
@@ -80,7 +84,8 @@ _SEAT_NAMES = frozenset(
     }
 )
 _MSG_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
-_OWNER_OK = frozenset({"fees", "system", "other"})
+# A creator owned by any other program is refused. Unreadable is refused too.
+_OWNER_OK = frozenset({"fees", "system"})
 _FEE_NOTE = "creator = fee program mint="
 
 PriceReader = Callable[[], Awaitable[tuple[Decimal, str] | None]]
@@ -198,6 +203,11 @@ def _bound_flags(store: LedgerStore, verdict: MintVerdict, creator_owner: str) -
     forces the 1 USDC cap. An unread owner refuses. A report can add flags
     and cannot clear them.
     """
+    if creator_owner == "other":
+        raise ApprovalError(
+            "creator_owner",
+            "creator owner is not System or the pump fee program",
+        )
     if creator_owner not in _OWNER_OK:
         raise ApprovalError("creator_unreadable", "creator owner could not be verified")
     flags = set(verdict.flags)
@@ -847,7 +857,7 @@ class RpcCurveSource:
                 "getAccountInfo",
                 [bonding_curve_address(mint), {"encoding": "base64"}],
             )
-        except (RpcError, PdaError, CurveDecodeError):
+        except (RpcError, CurvePdaError, CurveDecodeError):
             return None
         if not isinstance(result, dict):
             return None
@@ -872,6 +882,94 @@ class RpcCurveSource:
 def new_approval_id(clock: Clock, seed: int) -> str:
     """One approval id from the injected clock and seed."""
     return f"apr-{IdFactory(clock, make_rng(seed)).ulid()}"
+
+
+async def flow_for_verdict(
+    *,
+    mint: str,
+    verdict: str,
+    endpoints: Sequence[str],
+    api_key: Any,
+    api_key_hosts: Sequence[str],
+    clock: Clock,
+    seed: int,
+    thresholds: SafetyThresholds,
+    program_id: str,
+    sig_page_limit: int,
+    sig_page_budget: int,
+) -> tuple[str, int | None]:
+    """Flow-check refusal and the reserve to store. Empty means the verdict may be written."""
+    try:
+        curve = bonding_curve_address(mint)
+    except CurvePdaError:
+        return "curve address unreadable", None
+    async with httpx.AsyncClient() as client:
+        rpc = RpcClient(
+            list(endpoints),
+            client,
+            clock,
+            make_rng(seed),
+            api_key=api_key,
+            api_key_hosts=api_key_hosts,
+        )
+        return await assess_verdict_flow(
+            rpc,
+            mint=mint,
+            curve_account=curve,
+            thresholds=thresholds,
+            program_id=program_id,
+            verdict=verdict,
+            sig_page_limit=sig_page_limit,
+            sig_page_budget=sig_page_budget,
+        )
+
+
+async def guard_approve_drawdown(
+    store: LedgerStore,
+    mint: str,
+    *,
+    endpoints: Sequence[str],
+    api_key: Any,
+    api_key_hosts: Sequence[str],
+    clock: Clock,
+    seed: int,
+    thresholds: SafetyThresholds,
+) -> None:
+    """Re-read the curve before approve. FAIL, BLIND, or a post-verdict drain refuses."""
+    async with httpx.AsyncClient() as client:
+        rpc = RpcClient(
+            list(endpoints),
+            client,
+            clock,
+            make_rng(seed),
+            api_key=api_key,
+            api_key_hosts=api_key_hosts,
+        )
+        await enforce_curve_drawdown(store, mint, rpc, thresholds)
+
+
+async def enforce_curve_drawdown(
+    store: LedgerStore,
+    mint: str,
+    rpc: RpcClient,
+    thresholds: SafetyThresholds,
+) -> None:
+    """Refuse when a fresh curve read is FAIL, BLIND, or down too far since the verdict."""
+    try:
+        curve = bonding_curve_address(mint)
+    except CurvePdaError as exc:
+        raise ApprovalError("curve_drawdown", "curve address unreadable") from exc
+    verdict = latest_mint_verdict(store, mint)
+    stored = verdict.reserve_lamports if verdict is not None else None
+    problem = await fresh_drawdown_problem(
+        rpc,
+        mint=mint,
+        curve_account=curve,
+        thresholds=thresholds,
+        stored_lamports=stored,
+    )
+    if problem:
+        raise ApprovalError("curve_drawdown", problem)
 
 
 async def creator_owner_for_mint(
@@ -922,8 +1020,13 @@ async def place_on_curve(
     seed: int,
     killswitch_path: Path,
     pump_fees_program_id: str = PUMP_FEES_PROGRAM_ID,
+    thresholds: SafetyThresholds | None = None,
 ) -> dict[str, Any]:
-    """Paper buy against a read-only curve account. getAccountInfo only."""
+    """Paper buy against a read-only curve account. getAccountInfo only.
+
+    The live curve is read again here. A drawdown that is FAIL or BLIND, or a
+    drop from the verdict reserve past the fail percent, refuses the place.
+    """
     mint = _approval_mint(store, approval_id)
     async with httpx.AsyncClient() as client:
         rpc = RpcClient(
@@ -937,6 +1040,7 @@ async def place_on_curve(
         owner = "system"
         if mint:
             owner = await read_curve_creator_owner(rpc, mint, pump_fees_program_id)
+            await enforce_curve_drawdown(store, mint, rpc, thresholds or SafetyThresholds())
         return await place_sniper_buy(
             store,
             ticket_id=ticket_id,

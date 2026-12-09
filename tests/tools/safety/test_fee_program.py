@@ -99,6 +99,9 @@ def _gates(deployer: str = "fee_program_unresolved", **overrides: str) -> list[C
         "liquidity_depth": "pass",
         "top10_concentration": "pass",
         "bundler_cluster": "pass",
+        "creator_flow": "pass",
+        "funder_cluster": "pass",
+        "curve_drawdown": "pass",
         "deployer_history": deployer,
     }
     statuses.update(overrides)

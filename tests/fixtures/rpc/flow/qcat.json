@@ -1,0 +1,11 @@
+{
+  "name": "qcat",
+  "supply": "1000000000000000",
+  "peak_lamports": 41270000000,
+  "current_lamports": 1400000000,
+  "sell_tokens": "206500000000000",
+  "sweep_tokens": "189700000000000",
+  "sweep_wallets": 12,
+  "cluster_wallets": 9,
+  "cluster_tokens": "120000000000000"
+}

@@ -111,7 +111,9 @@ def test_clear_requires_a_fresh_report_and_keeps_report_flags(tmp_path: Path) ->
             _verdict(store, clock)
         assert stale.value.reason == "safety_report_stale"
         _report(store, clock, creator=True, unresolved=True, owner="fees")
-        parsed = parse_verdict_line(_verdict(store, clock, flags=frozenset()))
+        parsed = parse_verdict_line(
+            _verdict(store, clock, verdict="CONDITIONAL", flags=frozenset())
+        )
         assert parsed is not None
         assert parsed.fee_program_creator is True
         assert parsed.fee_program_unresolved is True
@@ -124,12 +126,14 @@ def test_manual_flags_can_add_a_restriction_and_cannot_drop_one(tmp_path: Path) 
     store = _store(tmp_path)
     try:
         _report(store, clock, creator=False, owner="system")
-        added = parse_verdict_line(_verdict(store, clock, flags=frozenset({"fee_program_creator"})))
+        added = parse_verdict_line(
+            _verdict(store, clock, verdict="CONDITIONAL", flags=frozenset({"fee_program_creator"}))
+        )
         assert added is not None and added.fee_program_creator is True
         store.close()
         store = _store(tmp_path / "keep")
         _report(store, clock, creator=True, owner="fees")
-        kept = parse_verdict_line(_verdict(store, clock, flags=frozenset()))
+        kept = parse_verdict_line(_verdict(store, clock, verdict="CONDITIONAL", flags=frozenset()))
         assert kept is not None and kept.fee_program_creator is True
     finally:
         store.close()
@@ -229,9 +233,9 @@ def test_one_fee_program_approval_blocks_the_next_draft_and_approve(tmp_path: Pa
     kill = _kill(tmp_path)
     try:
         _report(store, clock, creator=True, owner="fees")
-        _verdict(store, clock, flags=frozenset())
+        _verdict(store, clock, verdict="CONDITIONAL", flags=frozenset())
         _report(store, clock, MINT_B, creator=True, owner="fees", at=format_ts_utc(START + 1))
-        _verdict(store, clock, MINT_B, at=format_ts_utc(START + 1))
+        _verdict(store, clock, MINT_B, verdict="CONDITIONAL", at=format_ts_utc(START + 1))
         phrase_a = draft_ticket(
             store,
             ticket_id=TICKET,
@@ -415,6 +419,121 @@ def test_human_message_ref_accepts_a_specific_message() -> None:
     assert human_message_ref("operator-msg-1") == "operator-msg-1"
 
 
+def test_fee_program_clear_is_refused(tmp_path: Path) -> None:
+    clock = FixtureClock(START)
+    store = _store(tmp_path)
+    try:
+        _report(store, clock, creator=True, owner="fees")
+        with pytest.raises(VerdictError) as refused:
+            _verdict(store, clock, verdict="CLEAR")
+        assert refused.value.reason == "fee_program_clear"
+        line = _verdict(store, clock, verdict="CONDITIONAL")
+        parsed = parse_verdict_line(line)
+        assert parsed is not None and parsed.verdict == "CONDITIONAL"
+        assert parsed.fee_program_creator is True
+    finally:
+        store.close()
+
+
+def test_other_creator_owner_is_refused_at_create_approve_and_place(tmp_path: Path) -> None:
+    clock = FixtureClock(START)
+    store = _store(tmp_path)
+    kill = _kill(tmp_path)
+    try:
+        _report(store, clock, owner="system")
+        _verdict(store, clock)
+        with pytest.raises(ApprovalError) as drafted:
+            draft_ticket(
+                store,
+                ticket_id=TICKET,
+                mint=MINT,
+                size_text="1",
+                unit="USDC",
+                slippage_bps=500,
+                ts_utc=clock.utc_iso(),
+                budget=RiskBudget(),
+                session_kill_path=kill,
+                creator_owner="other",
+            )
+        assert drafted.value.reason == "creator_owner"
+        phrase = draft_ticket(
+            store,
+            ticket_id=TICKET,
+            mint=MINT,
+            size_text="1",
+            unit="USDC",
+            slippage_bps=500,
+            ts_utc=clock.utc_iso(),
+            budget=RiskBudget(),
+            session_kill_path=kill,
+            creator_owner="system",
+        )
+
+        async def _rate() -> tuple[Decimal, str]:
+            return Decimal("100"), "fixture"
+
+        with pytest.raises(ApprovalError) as approved:
+            asyncio.run(
+                record_ticket_approval(
+                    store,
+                    ticket_id=TICKET,
+                    phrase=phrase,
+                    by="human",
+                    seat="chief",
+                    clock=clock,
+                    budget=RiskBudget(),
+                    approval_id=new_approval_id(clock, SEED),
+                    price_reader=_rate,
+                    max_slippage_bps=500,
+                    human_msg_ref="operator-msg-1",
+                    session_kill_path=kill,
+                    creator_owner="other",
+                )
+            )
+        assert approved.value.reason == "creator_owner"
+        record = asyncio.run(
+            record_ticket_approval(
+                store,
+                ticket_id=TICKET,
+                phrase=phrase,
+                by="human",
+                seat="chief",
+                clock=clock,
+                budget=RiskBudget(),
+                approval_id=new_approval_id(clock, SEED),
+                price_reader=_rate,
+                max_slippage_bps=500,
+                human_msg_ref="operator-msg-1",
+                session_kill_path=kill,
+                creator_owner="system",
+            )
+        )
+
+        class _Curve:
+            async def curve(self, _mint: str) -> None:
+                return None
+
+        with pytest.raises(ApprovalError) as placed:
+            asyncio.run(
+                place_sniper_buy(
+                    store,
+                    ticket_id=TICKET,
+                    approval_id=record.id,
+                    seat="sniper",
+                    clock=clock,
+                    budget=RiskBudget(),
+                    limits=EngineLimits(),
+                    price_source=_Curve(),  # type: ignore[arg-type]
+                    session_kill_path=kill,
+                    seed=SEED,
+                    creator_owner="other",
+                )
+            )
+        assert placed.value.reason == "creator_owner"
+    finally:
+        store.close()
+
+
 def test_unreadable_owner_and_a_bad_report_refuse(tmp_path: Path) -> None:
     clock = FixtureClock(START)
     store = _store(tmp_path)
@@ -475,7 +594,7 @@ def test_open_fee_position_blocks_the_next_draft(tmp_path: Path) -> None:
     kill = _kill(tmp_path)
     try:
         _report(store, clock, creator=True, owner="fees")
-        _verdict(store, clock)
+        _verdict(store, clock, verdict="CONDITIONAL")
         ts = clock.utc_iso()
         store.append(
             ts_utc=ts,
@@ -534,7 +653,7 @@ def test_expired_or_placed_fee_approval_does_not_block_a_new_draft(tmp_path: Pat
     kill = _kill(tmp_path)
     try:
         _report(store, clock, creator=True, owner="fees")
-        _verdict(store, clock)
+        _verdict(store, clock, verdict="CONDITIONAL")
         ts = clock.utc_iso()
         store.append(
             ts_utc=ts,
