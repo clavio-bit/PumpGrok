@@ -12,6 +12,7 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any
 
+from pumpgrok.core.errors import DataStale
 from pumpgrok.tools.onchain.curve_accounts import bonding_curve_address
 from pumpgrok.tools.onchain.curve_layout import CurveDecodeError, decode_curve_account
 from pumpgrok.tools.onchain.deployer_history import (
@@ -300,6 +301,81 @@ async def _load_transaction(rpc: RpcClient, signature: str) -> dict[str, Any] | 
     return tx
 
 
+def _scan_failed(history: dict[str, Any]) -> bool:
+    """True when the launcher history read itself failed.
+
+    A finished scan that simply did not contain the subject CREATE is not a
+    read failure. RPC errors, a budget stop, an undetermined window, or an
+    unreadable subject are.
+    """
+    if history.get("subject_unreadable") is True or history.get("undetermined") is True:
+        return True
+    if history.get("truncated") is True:
+        return True
+    rpc_errors = history.get("rpc_errors")
+    return isinstance(rpc_errors, int) and not isinstance(rpc_errors, bool) and rpc_errors > 0
+
+
+def _blind_history(payer: str, history: dict[str, Any] | None, reason: str) -> LauncherResolution:
+    """Launcher found, history unread. The deployer check stays BLIND, which KILLs."""
+    row: dict[str, Any] = dict(history or {})
+    row["fee_program_creator"] = True
+    row["fee_program_unresolved"] = False
+    row["creator_owner"] = "fees"
+    row["truncated"] = True
+    row["undetermined"] = True
+    row["subject_unreadable"] = True
+    rpc_errors = row.get("rpc_errors")
+    counted = rpc_errors if isinstance(rpc_errors, int) and not isinstance(rpc_errors, bool) else 0
+    row["rpc_errors"] = max(counted, 1)
+    row.setdefault("tokens_seen", 0)
+    row.setdefault("rugs", 0)
+    row.setdefault("fail_window_launches", 0)
+    row.setdefault("unparsed_creates", 0)
+    row.setdefault("mints", [])
+    row["creator_flag"] = f"{FEE_PROGRAM_FLAG}; launcher = {payer}; history unreadable"
+    return LauncherResolution(True, payer, row, reason)
+
+
+async def _launcher_history(
+    rpc: RpcClient,
+    payer: str,
+    mint: str,
+    *,
+    index: CreateIndexConfig | None,
+    fail_launches: int,
+    fail_window_days: int,
+    fail_rugs: int,
+) -> LauncherResolution | dict[str, Any]:
+    """History for a known launcher, or a BLIND resolution when the read fails."""
+    try:
+        history = await run_deployer_history(
+            DeployerHistoryIn(creator=payer, subject_mint=mint),
+            rpc,
+            fail_launches=fail_launches,
+            fail_window_days=fail_window_days,
+            fail_rugs=fail_rugs,
+            index=index,
+            count_seeded_subject=False,
+        )
+    except (DataStale, RpcError):
+        return _blind_history(payer, None, "history_unreadable")
+    history["fee_program_creator"] = True
+    if history.get("subject_create_seen") is True:
+        return history
+    if _scan_failed(history):
+        return _blind_history(payer, history, "history_unreadable")
+    return LauncherResolution(False, payer, history, "subject CREATE missing")
+
+
+def _resolved_history(payer: str, history: dict[str, Any]) -> LauncherResolution:
+    """A finished scan of a system-owned launcher."""
+    history["creator_owner"] = "fees"
+    history["creator_flag"] = f"{FEE_PROGRAM_FLAG}; launcher = {payer}"
+    history["fee_program_unresolved"] = False
+    return LauncherResolution(True, payer, history, "")
+
+
 async def _judge_create(  # noqa: PLR0911
     rpc: RpcClient,
     tx: dict[str, Any],
@@ -324,22 +400,45 @@ async def _judge_create(  # noqa: PLR0911
         return LauncherResolution(False, None, None, "rpc_error")
     if kind != "system":
         return LauncherResolution(False, None, None, "non-System signer")
-    history = await run_deployer_history(
-        DeployerHistoryIn(creator=payer, subject_mint=mint),
+    found = await _launcher_history(
         rpc,
+        payer,
+        mint,
+        index=index,
         fail_launches=fail_launches,
         fail_window_days=fail_window_days,
         fail_rugs=fail_rugs,
-        index=index,
-        count_seeded_subject=False,
     )
-    history["fee_program_creator"] = True
-    if history.get("subject_create_seen") is not True:
-        return LauncherResolution(False, payer, history, "subject CREATE missing")
-    history["creator_owner"] = "fees"
-    history["creator_flag"] = f"{FEE_PROGRAM_FLAG}; launcher = {payer}"
-    history["fee_program_unresolved"] = False
-    return LauncherResolution(True, payer, history, "")
+    if isinstance(found, LauncherResolution):
+        return found
+    return _resolved_history(payer, found)
+
+
+async def read_curve_creator_owner(rpc: RpcClient, mint: str, program_id: str) -> str:
+    """Owner class of the bonding-curve creator. An unread account is ``unreadable``.
+
+    ``fees`` means the creator account is owned by ``program_id`` and starts
+    with the SharingConfig discriminator. This is a getAccountInfo read only.
+    """
+    try:
+        address = bonding_curve_address(mint)
+    except PdaError:
+        return "unreadable"
+    try:
+        result = await rpc.call("getAccountInfo", [address, {"encoding": "base64"}])
+    except RpcError:
+        return "unreadable"
+    value = result.get("value") if isinstance(result, dict) else None
+    raw = _b64_data(value) if isinstance(value, dict) else None
+    if raw is None:
+        return "unreadable"
+    try:
+        creator = decode_curve_account(raw).creator
+    except CurveDecodeError:
+        return "unreadable"
+    if not creator:
+        return "unreadable"
+    return await creator_kind(rpc, creator, program_id)
 
 
 async def resolve_launcher(

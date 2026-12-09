@@ -375,10 +375,20 @@ async def test_whale_still_fails_and_forces_kill() -> None:
 async def test_lookup_failure_stays_advisory_without_a_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A pool-lookup BLIND stays advisory when the provider record is exactly none.
+
+    RISK_PARITY keeps the holder pair advisory only for that record. A missing
+    record, any other value, or a missing kill registry is KILL (fail closed).
+    This test pins both inputs itself. It does not read the operator
+    ``var/desk/session_kills.jsonl``. The expectation stays CLEAR because that
+    is the documented advisory rule, not a loosening of the fail-closed paths.
+    """
     record = tmp_path / ".planning" / "STATE.md"
     record.parent.mkdir(parents=True)
     record.write_text("paid_rpc_provider: none\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
+    kills = tmp_path / "kills.jsonl"
+    kills.write_text("", encoding="utf-8")
     rpc = _rpc(
         _handler(
             mint=TOGO,
@@ -392,6 +402,7 @@ async def test_lookup_failure_stays_advisory_without_a_provider(
     out = await run_score_report(
         ScoreReportIn(mint=TOGO, curve_account=CURVE, checks=["top10_concentration"]),
         rpc,
+        session_kill_file=str(kills),
     )
     row = out["checks"][0]
     assert row["status"] == "blind"
@@ -408,6 +419,8 @@ async def test_lookup_failure_blind_still_kills_when_a_provider_is_recorded(
     record.parent.mkdir(parents=True)
     record.write_text("paid_rpc_provider: test-provider\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
+    kills = tmp_path / "kills.jsonl"
+    kills.write_text("", encoding="utf-8")
     rpc = _rpc(
         _handler(
             mint=TOGO,
@@ -421,6 +434,7 @@ async def test_lookup_failure_blind_still_kills_when_a_provider_is_recorded(
     out = await run_score_report(
         ScoreReportIn(mint=TOGO, curve_account=CURVE, checks=["top10_concentration"]),
         rpc,
+        session_kill_file=str(kills),
     )
     assert out["checks"][0]["status"] == "blind"
     assert out["failed_required_checks"] == []

@@ -1,0 +1,15 @@
+{
+  "case": "launcher found, history read failed",
+  "history": {
+    "tokens_seen": 0,
+    "rugs": 0,
+    "fail_window_launches": 0,
+    "mints": [],
+    "subject_create_seen": false,
+    "truncated": true,
+    "undetermined": true,
+    "rpc_errors": 1,
+    "unparsed_creates": 0,
+    "subject_unreadable": true
+  }
+}

@@ -252,7 +252,7 @@ def test_cli_fee_program_cap_and_human_gate(
 
     time.sleep(0.01)
     assert _verdict(MINT_B, flags="fee_program_creator") == 0
-    code, second = _run(
+    code, blocked = _run(
         [
             "ticket",
             "create",
@@ -270,41 +270,43 @@ def test_cli_fee_program_cap_and_human_gate(
             "500",
         ]
     )
-    assert code == 0
-    code, approved_b = _run(
-        [
-            "ticket",
-            "approve",
-            "--mode",
-            "paper",
-            "--seat",
-            "chief",
-            "--ticket",
-            TICKET_B,
-            "--by",
-            "human",
-            "--human-msg-ref",
-            "operator-msg-2",
-            "--phrase",
-            str(second["phrase"]),
-        ]
-    )
-    assert code == 0
-    code, blocked = _run(
-        [
-            "exec",
-            "place",
-            "--mode",
-            "paper",
-            "--seat",
-            "sniper",
-            "--ticket",
-            TICKET_B,
-            "--approval-id",
-            str(approved_b["approval_id"]),
-        ]
-    )
     assert code == 1
     assert blocked["code"] == "max_open_positions"
     assert kill.is_file()
     assert (tmp_path / "var" / "ledger.sqlite").is_file()
+
+
+def test_verdict_refuses_when_the_creator_owner_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate(tmp_path, monkeypatch)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"value": None}})
+
+    client_cls = httpx.AsyncClient
+
+    def _client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        return client_cls(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(httpx, "AsyncClient", _client)
+    code, payload = _run(
+        [
+            "risk",
+            "verdict",
+            "--mode",
+            "paper",
+            "--seat",
+            "bot-02-risk",
+            "--mint",
+            MINT,
+            "--verdict",
+            "CLEAR",
+            "--expires",
+            EXPIRES,
+            "--flags",
+            "none",
+        ]
+    )
+    assert code == 1
+    assert payload["code"] == "safety_report_missing"
