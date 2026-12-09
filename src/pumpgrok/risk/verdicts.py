@@ -3,7 +3,13 @@
 A paper ticket, its approval, and the sniper place all require the latest
 verdict for that exact mint to be CLEAR or CONDITIONAL, unexpired, and
 written by ``bot-02-risk``. KILL, a missing row, a bad row, or an expired
-row refuses. Session kills are a separate registry and are not cleared here.
+row refuses. A KILL row is terminal for that mint: any later CLEAR or
+CONDITIONAL is ignored, and create, approve, and place keep refusing.
+Session kills are a separate registry and are not cleared here.
+
+CLEAR and CONDITIONAL also require a fresh safety-report note for the mint.
+``fee_program_creator`` and ``fee_program_unresolved`` are taken from that
+note. Caller flags may add those restrictions and cannot remove them.
 
 The text shape is one line::
 
@@ -22,6 +28,12 @@ from pumpgrok.core.risk_budget import RiskBudget
 from pumpgrok.ledger.store import LedgerStore
 from pumpgrok.replay.clock import format_ts_utc, parse_ts_utc
 from pumpgrok.risk.engine.constants import KILL_VERDICT_RE
+from pumpgrok.risk.safety_reports import (
+    SAFETY_REPORT_STALE_S,
+    SafetyReport,
+    latest_safety_report,
+    report_problem,
+)
 from pumpgrok.tools import ensure_paper_genesis
 
 RISK_SEAT = "bot-02-risk"
@@ -124,23 +136,37 @@ def _legacy_kill(text: str, mint: str) -> MintVerdict | None:
     )
 
 
+def _row_verdict(text: str, mint: str) -> MintVerdict | None:
+    """A structured verdict for ``mint``, or a legacy KILL note for ``mint``."""
+    parsed = parse_verdict_line(text)
+    if parsed is not None and parsed.mint == mint:
+        return parsed
+    return _legacy_kill(text, mint)
+
+
 def latest_mint_verdict(store: LedgerStore, mint: str) -> MintVerdict | None:
-    """The last risk-seat verdict for ``mint``. Other seats are ignored."""
+    """The verdict that authorises ``mint``.
+
+    Any KILL row for the mint, including a legacy note, is terminal and is
+    returned even when a later CLEAR or CONDITIONAL exists. Otherwise the
+    last risk-seat row is returned. Other seats are ignored.
+    """
     found: MintVerdict | None = None
+    killed: MintVerdict | None = None
     for event in store.read(types=["JournalNote"], limit=None):
         payload = event.get("payload")
         if not isinstance(payload, dict):
             continue
         if payload.get("note_kind") != "verdict" or payload.get("seat") != RISK_SEAT:
             continue
-        text = str(payload.get("text") or "")
-        parsed = parse_verdict_line(text)
-        if parsed is not None and parsed.mint == mint:
-            found = parsed
+        parsed = _row_verdict(str(payload.get("text") or ""), mint)
+        if parsed is None:
             continue
-        legacy = _legacy_kill(text, mint)
-        if legacy is not None:
-            found = legacy
+        if parsed.verdict == "KILL":
+            killed = parsed
+        found = parsed
+    if killed is not None:
+        return killed
     return found
 
 
@@ -165,7 +191,8 @@ def verdict_problem(
             deadline = parse_ts_utc(found.expires)
         except ValueError:
             deadline = None
-        flags_differ = ticket_flags is not None and found.flags != ticket_flags
+        # Ticket flags may add restrictions. They may not drop a verdict flag.
+        flags_differ = ticket_flags is not None and not found.flags <= ticket_flags
         if deadline is None or flags_differ:
             reason = "verdict_mismatch"
         elif now > deadline:
@@ -201,6 +228,43 @@ def acting_risk_seat(seat: str) -> str:
     raise VerdictError("seat_refused", "only the risk seat records a mint verdict")
 
 
+def _merged_flags(manual: frozenset[str], report: SafetyReport | None) -> frozenset[str]:
+    """Manual flags union the report. The report's restrictions stay set."""
+    merged = set(manual)
+    if report is not None:
+        merged |= set(report.flags)
+    if FLAG_UNRESOLVED in merged:
+        merged.add(FLAG_CREATOR)
+    return frozenset(merged)
+
+
+def _flags_from_report(
+    store: LedgerStore,
+    mint: str,
+    verdict: str,
+    flags: frozenset[str],
+    at: str,
+    *,
+    stale_after_s: float,
+) -> frozenset[str]:
+    """Derive restrictions from the safety report. CLEAR needs a fresh note."""
+    report = latest_safety_report(store, mint)
+    if verdict == "KILL":
+        return _merged_flags(flags, report)
+    try:
+        now = parse_ts_utc(at)
+    except ValueError as exc:
+        raise VerdictError("bad_expiry", "verdict times must be UTC ISO-8601") from exc
+    problem = report_problem(report, mint, now, stale_after_s)
+    if problem:
+        detail = {
+            "safety_report_missing": f"no fresh safety report for {mint}",
+            "safety_report_stale": f"safety report for {mint} is stale",
+        }.get(problem, f"safety report for {mint} was refused")
+        raise VerdictError(problem, detail)
+    return _merged_flags(flags, report)
+
+
 def record_risk_verdict(
     store: LedgerStore,
     *,
@@ -212,6 +276,7 @@ def record_risk_verdict(
     seat: str,
     budget: RiskBudget,
     mode: str = "paper",
+    stale_after_s: float = SAFETY_REPORT_STALE_S,
 ) -> str:
     """Append one risk-seat verdict. Returns the stored line."""
     if mode != "paper":
@@ -232,6 +297,10 @@ def record_risk_verdict(
         raise VerdictError("bad_flags", str(exc)) from exc
     if checked != flags:
         raise VerdictError("bad_flags", "verdict flags are not a known set")
+    prior = latest_mint_verdict(store, mint)
+    if prior is not None and prior.verdict == "KILL" and verdict != "KILL":
+        raise VerdictError("verdict_kill", f"RISK verdict for {mint} is KILL")
+    flags = _flags_from_report(store, mint, verdict, flags, at, stale_after_s=stale_after_s)
     line = verdict_line(verdict=verdict, mint=mint, at=at, expires=expires, flags=flags)
     if parse_verdict_line(line) is None:
         raise VerdictError("bad_verdict", "verdict line did not parse")

@@ -29,7 +29,8 @@ from pumpgrok.gateway import (
 from pumpgrok.ledger.store import LedgerStore
 from pumpgrok.replay.clock import FixtureClock, format_ts_utc
 from pumpgrok.risk.limits import EngineLimits
-from pumpgrok.risk.verdicts import FLAG_CREATOR, record_risk_verdict
+from pumpgrok.risk.safety_reports import record_safety_report
+from pumpgrok.risk.verdicts import FLAG_CREATOR, FLAG_UNRESOLVED, record_risk_verdict
 
 START = 1_769_900_000.0
 SEED = 7
@@ -86,12 +87,23 @@ def _seed(
     flags: frozenset[str] = frozenset(),
     ttl_s: float = 86_400.0,
 ) -> None:
+    at = clock.utc_iso()
+    if verdict != "KILL":
+        record_safety_report(
+            store,
+            mint=mint,
+            at=at,
+            fee_program_creator=FLAG_CREATOR in flags or FLAG_UNRESOLVED in flags,
+            fee_program_unresolved=FLAG_UNRESOLVED in flags,
+            creator_owner="fees" if FLAG_CREATOR in flags or FLAG_UNRESOLVED in flags else "system",
+            budget=RiskBudget(),
+        )
     record_risk_verdict(
         store,
         mint=mint,
         verdict=verdict,  # type: ignore[arg-type]
         flags=flags,
-        at=clock.utc_iso(),
+        at=at,
         expires=format_ts_utc(clock.now() + ttl_s),
         seat="bot-02-risk",
         budget=RiskBudget(),
@@ -133,6 +145,7 @@ def _draft(
         session_kill_path=_kill_for(store),
         sol_price_usdc=price,
         expires_at=expires,
+        creator_owner="system",
     )
 
 
@@ -165,6 +178,7 @@ async def _approve(
         max_slippage_bps=cap,
         human_msg_ref=human_msg_ref,
         session_kill_path=_kill_for(store),
+        creator_owner="system",
         mode=mode,
     )
 
@@ -190,6 +204,7 @@ async def _place(
         price_source=_Hold(_snap()),
         session_kill_path=kill,
         seed=SEED,
+        creator_owner="system",
         mode=mode,
         env={},
         killswitch_path=kill.parent / "no-killswitch",
@@ -539,6 +554,7 @@ def test_create_refuses_a_missing_or_killed_verdict_and_an_oversized_ticket(tmp_
                 ts_utc=clock.utc_iso(),
                 budget=RiskBudget(),
                 session_kill_path=kill,
+                creator_owner="system",
             )
         assert missing.value.reason == "verdict_missing"
         _seed(store, clock, verdict="KILL")
@@ -553,6 +569,7 @@ def test_create_refuses_a_missing_or_killed_verdict_and_an_oversized_ticket(tmp_
                 ts_utc=clock.utc_iso(),
                 budget=RiskBudget(),
                 session_kill_path=kill,
+                creator_owner="system",
             )
         assert killed.value.reason == "verdict_kill"
         store.close()
@@ -570,6 +587,7 @@ def test_create_refuses_a_missing_or_killed_verdict_and_an_oversized_ticket(tmp_
                 ts_utc=clock.utc_iso(),
                 budget=RiskBudget(),
                 session_kill_path=kill,
+                creator_owner="system",
             )
         assert sized.value.reason == "size_cap"
         _seed(store, clock, flags=frozenset({FLAG_CREATOR}))
@@ -584,6 +602,7 @@ def test_create_refuses_a_missing_or_killed_verdict_and_an_oversized_ticket(tmp_
                 ts_utc=format_ts_utc(clock.now() + 1),
                 budget=RiskBudget(),
                 session_kill_path=kill,
+                creator_owner="system",
             )
         assert fee.value.reason == "size_cap"
     finally:

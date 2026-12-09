@@ -13,6 +13,7 @@ import httpx
 from pydantic import SecretStr
 
 from pumpgrok.config.settings import SafetyThresholds
+from pumpgrok.core.errors import DataStale
 from pumpgrok.replay.clock import FixtureClock
 from pumpgrok.risk.session_kills import append_session_kill
 from pumpgrok.tools.onchain.curve_accounts import bonding_curve_address
@@ -23,6 +24,7 @@ from pumpgrok.tools.onchain.fee_creator import (
     SHARING_CONFIG_DISCRIMINATOR,
     SYSTEM_PROGRAM,
     classify_account,
+    read_curve_creator_owner,
     resolve_launcher,
     sharing_config_discriminator,
 )
@@ -422,6 +424,9 @@ def test_thresholds_object_is_unchanged_for_the_normal_path() -> None:
 COKE_LAUNCHER = "gVDXhoGbePACvSqN7CZBtQXFW9eyJwsgudPEwSydAkx"
 COKE_FAILED_PAYER = "7sNoGcoS11111111111111111111111111111111"
 _FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "rpc" / "fee_program" / "coke.json"
+_UNREAD = (
+    Path(__file__).resolve().parents[2] / "fixtures" / "rpc" / "fee_program" / "history_unread.json"
+)
 _CURVE = (
     Path(__file__).resolve().parents[2] / "fixtures" / "rpc" / "bonding_curve" / "aumeme_curve.json"
 )
@@ -574,3 +579,167 @@ async def test_failed_signature_is_skipped_and_the_block_miss_falls_back() -> No
     assert found.launcher == launcher
     assert found.launcher != failed_payer
     assert found.reason == "subject CREATE missing"
+
+
+def _launcher_handler(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content.decode("utf-8"))
+    method = body["method"]
+    if method == "getSignaturesForAddress":
+        result: object = [{"signature": "oldest", "slot": 1}]
+    elif method == "getTransaction":
+        result = _create_tx(MINT, LAUNCHER)
+    elif method == "getAccountInfo":
+        result = _account(SYSTEM)
+    else:
+        raise AssertionError(method)
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+
+def _unread_fixture() -> dict[str, object]:
+    loaded = json.loads(_UNREAD.read_text(encoding="utf-8"))
+    history = loaded["history"]
+    assert isinstance(history, dict)
+    return history
+
+
+async def _resolve_twice(monkeypatch, history_fn):  # type: ignore[no-untyped-def]
+    monkeypatch.setattr("pumpgrok.tools.onchain.fee_creator.run_deployer_history", history_fn)
+
+    async def once() -> tuple[bool, str, str | None, dict[str, object] | None]:
+        found = await resolve_launcher(
+            _rpc(_launcher_handler),
+            MINT,
+            program_id=PUMP_FEES_PROGRAM_ID,
+            index=None,
+            page_limit=10,
+            page_budget=2,
+            fail_launches=10,
+            fail_window_days=1,
+            fail_rugs=1,
+        )
+        history = found.history if isinstance(found.history, dict) else None
+        return found.resolved, found.reason, found.launcher, history
+
+    first = await once()
+    second = await once()
+    assert first == second
+    return first
+
+
+async def test_history_read_failure_is_blind_and_kills(monkeypatch, tmp_path) -> None:
+    """The launcher is known. A failed history read is BLIND, which is KILL."""
+    payload = _unread_fixture()
+
+    async def _history(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        return dict(payload)
+
+    resolved, reason, launcher, history = await _resolve_twice(monkeypatch, _history)
+    assert resolved is True
+    assert reason == "history_unreadable"
+    assert launcher == LAUNCHER
+    assert history is not None
+    assert history["fee_program_creator"] is True
+    assert history["fee_program_unresolved"] is False
+    assert check_deployer_history(history).status == "blind"  # type: ignore[arg-type]
+    path = tmp_path / "kills.jsonl"
+    path.write_text("", encoding="utf-8")
+    rows = _gates(deployer="blind")
+    killed = _apply_fee_program("CLEAR", rows, MINT, str(path), "paper", fee_creator=True)
+    assert killed == "KILL"
+    assert _apply_fee_program("CLEAR", rows, MINT, str(path), "paper") == "CLEAR"
+
+
+async def test_history_data_stale_is_the_same_blind_kill(monkeypatch, tmp_path) -> None:
+    async def _history(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise DataStale("onchain.deployer_history upstream failed")
+
+    resolved, reason, _launcher, history = await _resolve_twice(monkeypatch, _history)
+    assert resolved is True
+    assert reason == "history_unreadable"
+    assert history is not None
+    assert check_deployer_history(history).status == "blind"  # type: ignore[arg-type]
+    path = tmp_path / "kills.jsonl"
+    path.write_text("", encoding="utf-8")
+    verdict = _apply_fee_program(
+        "CLEAR", _gates(deployer="blind"), MINT, str(path), "paper", fee_creator=True
+    )
+    assert verdict == "KILL"
+    missing = tmp_path / "missing-kills.jsonl"
+    assert _apply_fee_program("CLEAR", _gates(), MINT, str(missing), "paper") == "KILL"
+    assert _apply_fee_program("CLEAR", _gates(deployer="blind"), MINT, str(path), "live") == "CLEAR"
+
+
+async def test_truncated_history_without_other_gaps_is_still_blind(monkeypatch) -> None:
+    async def _history(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        return {
+            "tokens_seen": 0,
+            "rugs": 0,
+            "fail_window_launches": 0,
+            "mints": [],
+            "subject_create_seen": False,
+            "truncated": True,
+            "undetermined": False,
+            "rpc_errors": 0,
+            "subject_unreadable": False,
+        }
+
+    resolved, reason, _launcher, history = await _resolve_twice(monkeypatch, _history)
+    assert resolved is True
+    assert reason == "history_unreadable"
+    assert history is not None
+    assert check_deployer_history(history).status == "blind"  # type: ignore[arg-type]
+
+
+async def test_rpc_error_count_alone_blinds_the_launcher_history(monkeypatch) -> None:
+    async def _history(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        return {
+            "tokens_seen": 1,
+            "rugs": 0,
+            "fail_window_launches": 0,
+            "mints": [],
+            "subject_create_seen": False,
+            "truncated": False,
+            "undetermined": False,
+            "rpc_errors": 2,
+            "subject_unreadable": False,
+        }
+
+    resolved, reason, _launcher, history = await _resolve_twice(monkeypatch, _history)
+    assert resolved is True
+    assert reason == "history_unreadable"
+    assert history is not None
+    assert int(history["rpc_errors"]) >= 1
+
+
+async def test_creator_owner_read_is_fees_system_or_unreadable() -> None:
+    account = _curve_account()
+    value = account["value"]
+    assert isinstance(value, dict)
+    state = decode_curve_account_base64(value["data"])
+    curve = bonding_curve_address(MINT)
+
+    def ok(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["method"] == "getAccountInfo"
+        address = body["params"][0]
+        if address == curve:
+            result: object = account
+        elif address == state.creator:
+            result = _account(PUMP_FEES_PROGRAM_ID, data=_disc())
+        else:
+            result = _account(SYSTEM)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    fees = await read_curve_creator_owner(_rpc(ok), MINT, PUMP_FEES_PROGRAM_ID)
+    assert fees == "fees"
+
+    def down(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "down"}}
+        )
+
+    assert await read_curve_creator_owner(_rpc(down), MINT, PUMP_FEES_PROGRAM_ID) == "unreadable"
+    assert (
+        await read_curve_creator_owner(_rpc(ok), "not-a-pubkey", PUMP_FEES_PROGRAM_ID)
+        == "unreadable"
+    )

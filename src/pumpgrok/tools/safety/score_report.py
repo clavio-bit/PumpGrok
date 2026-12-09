@@ -779,13 +779,15 @@ def _apply_paper_caps(
 
 
 def _kill_facts(
-    rows: list[CheckResult], *, advisory_active: bool
+    rows: list[CheckResult], *, advisory_active: bool, fee_creator: bool = False
 ) -> tuple[list[str], list[str], list[str]]:
     """Required blinds, advisory holder blinds, and required fails.
 
     A fail counts only when its id is in ``REQUIRED_IDS``. A warn does not
     count. Advisory ids are absent from ``REQUIRED_IDS``, so a fail there
-    does not count. The holder-pair carve-out applies only to BLIND.
+    does not count. The holder-pair carve-out applies only to BLIND. A
+    fee-program creator's deployer BLIND is not advisory: a history read
+    that failed after the launcher was found is KILL.
     """
     blind_required: list[str] = []
     advisory_blind: list[str] = []
@@ -796,7 +798,10 @@ def _kill_facts(
             continue
         if row.status != "blind" or row.id not in REQUIRED_IDS:
             continue
-        if advisory_active and row.id in HOLDER_ADVISORY_PAIR:
+        advisory = advisory_active and row.id in HOLDER_ADVISORY_PAIR
+        if advisory and fee_creator and row.id == "deployer_history":
+            advisory = False
+        if advisory:
             advisory_blind.append(row.id)
         else:
             blind_required.append(row.id)
@@ -914,32 +919,52 @@ _FEE_GATES = (
 )
 
 
+def _unresolved_fee_verdict(
+    verdict: Literal["CLEAR", "CONDITIONAL", "KILL"],
+    rows: list[CheckResult],
+    mint: str,
+    path: str | None,
+) -> Literal["CLEAR", "CONDITIONAL", "KILL"]:
+    """CONDITIONAL only when every fee gate passes and the registry is clear."""
+    try:
+        kills = read_session_kills(path)
+    except SessionKillFileError:
+        return "KILL"
+    blocked = (
+        mint in kills
+        or verdict == "KILL"
+        or any(_status(rows, check_id) != "pass" for check_id in _FEE_GATES)
+    )
+    if blocked:
+        return "KILL"
+    return "CONDITIONAL"
+
+
 def _apply_fee_program(
     verdict: Literal["CLEAR", "CONDITIONAL", "KILL"],
     rows: list[CheckResult],
     mint: str,
     path: str | None,
     mode: str,
+    *,
+    fee_creator: bool = False,
 ) -> Literal["CLEAR", "CONDITIONAL", "KILL"]:
     """Unresolved fee-program creators are never CLEAR. Paper only.
 
     CONDITIONAL requires every gate to be a strict pass and a readable kill
     registry that does not name ``mint``. One exception: this does not stack
-    with the bundler BLIND cap.
+    with the bundler BLIND cap. A fee-program creator whose deployer check is
+    BLIND is KILL. That includes a launcher that was found but whose history
+    read failed. The unpaid-provider advisory carve-out does not apply.
     """
-    if mode != "paper" or _status(rows, "deployer_history") != "fee_program_unresolved":
+    if mode != "paper":
         return verdict
-    try:
-        kills = read_session_kills(path)
-    except SessionKillFileError:
+    deployer = _status(rows, "deployer_history")
+    if fee_creator and deployer == "blind":
         return "KILL"
-    if mint in kills:
-        return "KILL"
-    if any(_status(rows, check_id) != "pass" for check_id in _FEE_GATES):
-        return "KILL"
-    if verdict == "KILL":
-        return "KILL"
-    return "CONDITIONAL"
+    if deployer != "fee_program_unresolved":
+        return verdict
+    return _unresolved_fee_verdict(verdict, rows, mint, path)
 
 
 def _apply_session_kill(
@@ -1025,8 +1050,9 @@ async def run_score_report(
     # Top-5 share only. A required fail forces KILL without setting this flag.
     hard_veto = bool(top is not None and top5 > Decimal(str(active.top5_share_veto)))
     advisory_active = not paid_rpc_provider_recorded()
+    fee_creator = bool(readings.dep is not None and readings.dep.get("fee_program_creator") is True)
     blind_required, advisory_blind_checks, failed_required = _kill_facts(
-        rows, advisory_active=advisory_active
+        rows, advisory_active=advisory_active, fee_creator=fee_creator
     )
     verdict = _apply_fee_program(
         _apply_session_kill(
@@ -1041,6 +1067,7 @@ async def run_score_report(
         inp.mint,
         session_kill_file,
         mode,
+        fee_creator=fee_creator,
     )
     out = {
         "score": int(score),

@@ -12,10 +12,12 @@ from pathlib import Path
 from pumpgrok.cli.codes import EXIT_LIVE, EXIT_OK
 from pumpgrok.cli.errors import _say, _tool_error
 from pumpgrok.config.settings import Settings
+from pumpgrok.core.approvals import parse_trade_phrase
 from pumpgrok.gateway import (
     CHIEF_SEATS,
     SNIPER_SEATS,
     ApprovalError,
+    creator_owner_for_mint,
     draft_ticket,
     new_approval_id,
     place_on_curve,
@@ -26,14 +28,59 @@ from pumpgrok.ledger.paths import PAPER_LEDGER_PATH
 from pumpgrok.ledger.store import LedgerStore
 from pumpgrok.replay.clock import WallClock
 from pumpgrok.risk.killswitch import killswitch_file
+from pumpgrok.risk.safety_reports import latest_safety_report, record_safety_report
 from pumpgrok.risk.session_kills import session_kill_path
-from pumpgrok.risk.verdicts import VerdictError, canonical_expiry, parse_flags, record_risk_verdict
+from pumpgrok.risk.verdicts import (
+    VerdictError,
+    acting_risk_seat,
+    canonical_expiry,
+    parse_flags,
+    record_risk_verdict,
+)
 
 
 def _live(verb: str) -> int:
     _say(sys.stdout, json.dumps({"ok": False, "code": "live_refused", "message": "paper only"}))
     _say(sys.stderr, f"{verb} failed: live_refused: paper only")
     return EXIT_LIVE
+
+
+def _creator_owner(settings: Settings, mint: str) -> str:
+    """On-chain owner class of the curve creator. Unreadable stays fail-closed."""
+    return asyncio.run(
+        creator_owner_for_mint(
+            mint,
+            endpoints=settings.rpc.endpoints,
+            api_key=settings.rpc.api_key,
+            api_key_hosts=settings.rpc.api_key_hosts,
+            clock=WallClock(),
+            seed=settings.replay.seed,
+            program_id=settings.safety.pump_fees_program_id,
+        )
+    )
+
+
+def _observed_creator(stored_creator: bool, owner: str) -> bool:
+    """The chain and any earlier report can set the flag. Neither can clear it."""
+    return owner == "fees" or stored_creator
+
+
+def _record_observed_report(
+    store: LedgerStore, settings: Settings, mint: str, owner: str, at: str
+) -> None:
+    """Persist the creator-owner read so the verdict has a fresh safety report."""
+    stored = latest_safety_report(store, mint)
+    record_safety_report(
+        store,
+        mint=mint,
+        at=at,
+        fee_program_creator=_observed_creator(
+            stored is not None and stored.fee_program_creator, owner
+        ),
+        fee_program_unresolved=stored is not None and stored.fee_program_unresolved,
+        creator_owner=owner,
+        budget=settings.risk,
+    )
 
 
 def _refusal(verb: str, exc: ApprovalError) -> int:
@@ -68,6 +115,7 @@ def draft_ticket_cli(args: argparse.Namespace, settings: Settings) -> int:
         sol_price = quoted[0]
     store = LedgerStore(str(PAPER_LEDGER_PATH))
     try:
+        owner = _creator_owner(settings, str(args.mint))
         phrase = draft_ticket(
             store,
             ticket_id=args.ticket,
@@ -80,6 +128,7 @@ def draft_ticket_cli(args: argparse.Namespace, settings: Settings) -> int:
             session_kill_path=session_kill_path(settings.safety.session_kill_file),
             sol_price_usdc=sol_price,
             expires_at=args.verdict_expires or "",
+            creator_owner=owner,
             mode="paper",
         )
     except ApprovalError as exc:
@@ -102,8 +151,13 @@ def approve_ticket(args: argparse.Namespace, settings: Settings) -> int:
     async def _reader() -> tuple[Decimal, str] | None:
         return await read_quoted_rate(settings.jupiter.quote_url)
 
+    try:
+        minted = parse_trade_phrase(str(args.phrase)).mint
+    except ValueError as exc:
+        return _tool_error(verb, "bad_phrase", str(exc))
     store = LedgerStore(str(PAPER_LEDGER_PATH))
     try:
+        owner = _creator_owner(settings, minted)
         record = asyncio.run(
             record_ticket_approval(
                 store,
@@ -118,6 +172,7 @@ def approve_ticket(args: argparse.Namespace, settings: Settings) -> int:
                 max_slippage_bps=settings.limits.max_slippage_bps,
                 human_msg_ref=args.human_msg_ref,
                 session_kill_path=session_kill_path(settings.safety.session_kill_file),
+                creator_owner=owner,
                 mode="paper",
             )
         )
@@ -165,6 +220,7 @@ async def _place(
         session_kill_path=session_kill_path(settings.safety.session_kill_file),
         seed=settings.replay.seed,
         killswitch_path=killswitch_file(Path("var") / "desk"),
+        pump_fees_program_id=settings.safety.pump_fees_program_id,
     )
 
 
@@ -212,12 +268,25 @@ def record_verdict_cli(args: argparse.Namespace, settings: Settings) -> int:
             expires = canonical_expiry(str(args.expires))
         except ValueError as exc:
             return _refusal(verb, ApprovalError("bad_flags", str(exc)))
+        at = clock.utc_iso()
+        acting_risk_seat(str(args.seat))
+        if str(args.verdict) in ("CLEAR", "CONDITIONAL"):
+            owner = _creator_owner(settings, str(args.mint))
+            if owner not in ("fees", "system", "other"):
+                return _refusal(
+                    verb,
+                    ApprovalError(
+                        "safety_report_missing",
+                        f"no fresh safety report for {args.mint}",
+                    ),
+                )
+            _record_observed_report(store, settings, str(args.mint), owner, at)
         line = record_risk_verdict(
             store,
             mint=str(args.mint),
             verdict=str(args.verdict),
             flags=flags,
-            at=clock.utc_iso(),
+            at=at,
             expires=expires,
             seat=str(args.seat),
             budget=settings.risk,

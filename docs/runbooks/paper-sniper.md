@@ -20,8 +20,15 @@ the slippage that can land is min(ticket, engine cap).
 
 `ticket create`, `ticket approve`, and `exec place` require a verdict for
 that exact mint, written by `bot-02-risk`. CLEAR or CONDITIONAL is required.
-Missing, KILL, expired, or a mint or flag mismatch is refused. A session
-kill in `var/desk/session_kills.jsonl` still refuses the mint.
+Missing, KILL, expired, or a flag that drops a verdict restriction is refused.
+A KILL row is terminal for that mint: a later CLEAR or CONDITIONAL does not
+authorise a ticket. A session kill in `var/desk/session_kills.jsonl` still
+refuses the mint.
+
+CLEAR and CONDITIONAL also require a safety-report note for that mint, not
+older than `limits.blind_max_s` (300 seconds). `risk verdict` reads the curve
+creator with `getAccountInfo` and records that note. The key, when one is
+configured, is sent as the `X-Api-Key` header and is not put in the URL.
 
 ```bash
 pumpgrok risk verdict --mode paper \
@@ -32,9 +39,14 @@ pumpgrok risk verdict --mode paper \
   --flags none
 ```
 
-`--flags fee_program_creator` marks a pump fee-program creator. Add
-`,fee_program_unresolved` when the launcher could not be resolved. The cap
-below applies whenever the creator flag is set, resolved or not.
+The fee-program flags are derived. A creator account owned by
+`pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ` sets `fee_program_creator`.
+`fee_program_unresolved` is kept when a safety report already recorded it.
+`--flags` may add `fee_program_creator` or `fee_program_unresolved`. It
+cannot clear either. Create, approve, and place each re-read the creator
+owner, so a verdict stored with `flags=none` still hits the 1 USDC cap when
+the creator is the fee program. An unreadable creator refuses the verdict
+and the ticket.
 
 ## 1. CHIEF drafts the ticket
 
@@ -59,9 +71,12 @@ Approve refuses the phrase after that time. The RISK verdict has its own expiry.
 
 CHIEF copies the human's message. The command does not invent a phrase.
 `--by` must be the literal `human`. It is stored as `human:human`. A seat id,
-including `human:<name>`, is refused. `--human-msg-ref` is required and is
-stored with the verbatim phrase, the sha256 of that phrase, and the sha256 of
-the ticket text.
+including `human:<name>`, is refused. `--human-msg-ref` is required. A seat
+name (`chief`, `scout`, `risk`, `whale`, `sniper`, `rug`, `exit`, `shill`,
+`signal`, `journal`) or a bot id (`bot-NN-*`) is refused. The reference is
+one token of at least eight characters and contains a digit, hyphen, or
+underscore, for example `operator-msg-1`. It is stored with the verbatim
+phrase, the sha256 of that phrase, and the sha256 of the ticket text.
 
 The CLI cannot cryptographically prove a human typed the phrase. `--by human`
 plus the message reference is an operator attestation, not a signature.
@@ -105,9 +120,15 @@ pumpgrok exec place --mode paper \
 ```
 
 There is no size flag. The order is the recorded lamports and the recorded
-slippage. Place checks the RISK verdict again, then the engine sizes the buy
-against the 2 USDC bankroll cap (1 USDC when `fee_program_creator` is set),
-not against 2 percent of the 10 SOL ledger. The fill is one paper buy through
-PaperAdapter. A second place, a used approval id, a second open fee-program
-position, a non-sniper seat, an unread curve, a session kill, or a live mode
-is refused.
+slippage. Place recomputes the ticket sha256 and refuses when the ticket
+text changed after approval. It checks the RISK verdict again, re-reads the
+creator owner, then the engine sizes the buy against the 2 USDC bankroll cap
+(1 USDC when `fee_program_creator` is set), not against 2 percent of the 10
+SOL ledger. With a fresh mark on every open position, a size above that cap
+is not filled: the engine caps the paper buy at 2 USDC, or 1 USDC for a
+fee-program creator. A missing mark stops at `data_stale` before that cap.
+The fill is one paper buy through PaperAdapter. A second place, a used
+approval id, a second open fee-program position, an approved fee-program
+ticket that has not been placed yet (refused at create and at approve as
+well as at place), a non-sniper seat, an unread curve, a session kill, or a
+live mode is refused.

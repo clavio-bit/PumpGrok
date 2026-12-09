@@ -121,7 +121,7 @@ def _add_risk_chief_rug(verbs: _VerbsAction, mode_option: _Parser) -> None:
     risk_verdict.add_argument(
         "--flags",
         default="none",
-        help="none, or fee_program_creator[,fee_program_unresolved]",
+        help="none, or fee_program_creator[,fee_program_unresolved]; adds restrictions only",
     )
     risk_verdict.add_argument(
         "--seat", default="bot-02-risk", help="bot-02-risk records the verdict"
@@ -170,7 +170,7 @@ def _add_journal_ticket(verbs: _VerbsAction, mode_option: _Parser) -> None:
     ticket_approve.add_argument(
         "--human-msg-ref",
         required=True,
-        help="reference to the human's message; the CLI cannot prove who sent it",
+        help="reference to one human message; a seat name or bot id is refused",
     )
     ticket_approve.add_argument("--seat", default="chief", help="CHIEF records the human phrase")
     ticket_cmd.add_parser("list", help="list tickets")
