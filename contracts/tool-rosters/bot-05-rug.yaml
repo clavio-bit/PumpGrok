@@ -1,7 +1,7 @@
 # RUG roster: 7 own tools + desk.* core eight (_core.yaml) = 15 effective.
 # Contract surface: contracts/tool-rosters/** (bot-02-risk, ownership.yaml). Consumer: bot-05-rug.
 # Least privilege: docs/ROSTER.md section 5 and 6; tool names from docs/TOOL_CATALOG.md.
-version: 1.1.0
+version: 1.2.0
 seat: bot-05-rug
 short: rug
 endpoint: /mcp/rug
@@ -138,9 +138,9 @@ tools:
   kind: read
   side_effect: read
   gates: []
-  description: 'Scored pre-trade safety report over the ten checks: mint and freeze authority, LP status,
-    transfer tax, honeypot, concentration, bundler cluster, deployer history, Token-2022 extensions and
-    liquidity depth. Blind checks are reported, never guessed.'
+  description: 'Scored pre-trade safety report over the thirteen checks: mint and freeze authority, LP status,
+    transfer tax, honeypot, concentration, bundler cluster, creator flow, funder cluster, curve drawdown,
+    deployer history, Token-2022 extensions and liquidity depth. Blind checks are reported, never guessed.'
   backend: safety.score_report
   input:
     type: object
@@ -168,6 +168,9 @@ tools:
           - honeypot
           - top10_concentration
           - bundler_cluster
+          - creator_flow
+          - funder_cluster
+          - curve_drawdown
           - deployer_history
           - token2022_extensions
           - liquidity_depth

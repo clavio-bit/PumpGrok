@@ -96,6 +96,26 @@ class SafetyThresholds(BaseModel):
     # Helius enhanced-transaction pages for one creator. Separate from the RPC budget.
     deployer_index_page_limit: float = Field(default=100.0, ge=1, le=100)
     deployer_index_page_budget: float = Field(default=4.0, ge=1, le=20)
+    # Creator sell of supply. Any positive sell below the fail line WARNs.
+    creator_sell_fail_supply_pct: float = Field(default=5.0, ge=0)
+    # Inbound consolidation into the creator. FAIL needs both wallet and supply bars.
+    creator_sweep_fail_wallets: float = Field(default=10.0, ge=0)
+    creator_sweep_fail_supply_pct: float = Field(default=5.0, ge=0)
+    creator_sweep_warn_wallets: float = Field(default=3.0, ge=0)
+    creator_sweep_warn_supply_pct: float = Field(default=1.0, ge=0)
+    # Share of supply bought by wallets funded by the creator's first SOL source.
+    funder_cluster_warn_supply_pct: float = Field(default=5.0, ge=0)
+    funder_cluster_fail_supply_pct: float = Field(default=10.0, ge=0)
+    # Real SOL reserve drop from the peak since creation.
+    curve_drawdown_warn_pct: float = Field(default=25.0, ge=0)
+    curve_drawdown_fail_pct: float = Field(default=50.0, ge=0)
+    # Signature pages for the creator, mint, and curve walks. A full last page is BLIND.
+    flow_sig_page_limit: float = Field(default=100.0, ge=1, le=1000)
+    flow_sig_page_budget: float = Field(default=4.0, ge=1, le=20)
+    # Buyers checked for the shared funder. Hitting the cap is BLIND.
+    funder_wallet_cap: float = Field(default=32.0, ge=1, le=64)
+    funder_page_limit: float = Field(default=20.0, ge=1, le=1000)
+    funder_page_budget: float = Field(default=2.0, ge=1, le=8)
 
 
 class SafetySettings(BaseModel):

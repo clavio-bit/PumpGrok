@@ -1,0 +1,11 @@
+{
+  "name": "clean",
+  "supply": "1000000000000000",
+  "peak_lamports": 5000000000,
+  "current_lamports": 5000000000,
+  "sell_tokens": "0",
+  "sweep_tokens": "0",
+  "sweep_wallets": 0,
+  "cluster_wallets": 0,
+  "cluster_tokens": "0"
+}

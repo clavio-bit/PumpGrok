@@ -306,7 +306,9 @@ async def test_deployer_blind_is_advisory_without_provider(
     assert isinstance(row.reason, str) and row.reason
     assert "deployer_history" in out.blind_checks
     assert "deployer_history" in out.advisory_blind_checks
-    assert out.verdict_recommendation != "KILL"
+    # Unreadable signatures also blind the required flow checks, which KILL.
+    assert "creator_flow" in out.blind_checks
+    assert out.verdict_recommendation == "KILL"
 
 
 async def test_required_blind_still_kills_without_provider(

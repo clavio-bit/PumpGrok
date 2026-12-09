@@ -19,6 +19,8 @@ from pumpgrok.gateway import (
     ApprovalError,
     creator_owner_for_mint,
     draft_ticket,
+    flow_for_verdict,
+    guard_approve_drawdown,
     new_approval_id,
     place_on_curve,
     read_quoted_rate,
@@ -158,6 +160,18 @@ def approve_ticket(args: argparse.Namespace, settings: Settings) -> int:
     store = LedgerStore(str(PAPER_LEDGER_PATH))
     try:
         owner = _creator_owner(settings, minted)
+        asyncio.run(
+            guard_approve_drawdown(
+                store,
+                minted,
+                endpoints=settings.rpc.endpoints,
+                api_key=settings.rpc.api_key,
+                api_key_hosts=settings.rpc.api_key_hosts,
+                clock=clock,
+                seed=settings.replay.seed,
+                thresholds=settings.safety.thresholds,
+            )
+        )
         record = asyncio.run(
             record_ticket_approval(
                 store,
@@ -221,6 +235,7 @@ async def _place(
         seed=settings.replay.seed,
         killswitch_path=killswitch_file(Path("var") / "desk"),
         pump_fees_program_id=settings.safety.pump_fees_program_id,
+        thresholds=settings.safety.thresholds,
     )
 
 
@@ -281,6 +296,25 @@ def record_verdict_cli(args: argparse.Namespace, settings: Settings) -> int:
                     ),
                 )
             _record_observed_report(store, settings, str(args.mint), owner, at)
+            problem, reserve = asyncio.run(
+                flow_for_verdict(
+                    mint=str(args.mint),
+                    verdict=str(args.verdict),
+                    endpoints=settings.rpc.endpoints,
+                    api_key=settings.rpc.api_key,
+                    api_key_hosts=settings.rpc.api_key_hosts,
+                    clock=clock,
+                    seed=settings.replay.seed,
+                    thresholds=settings.safety.thresholds,
+                    program_id=settings.safety.pump_fees_program_id,
+                    sig_page_limit=settings.safety.fee_program_sig_page_limit,
+                    sig_page_budget=settings.safety.fee_program_sig_page_budget,
+                )
+            )
+            if problem:
+                return _refusal(verb, ApprovalError("flow_check", problem))
+        else:
+            reserve = None
         line = record_risk_verdict(
             store,
             mint=str(args.mint),
@@ -291,6 +325,7 @@ def record_verdict_cli(args: argparse.Namespace, settings: Settings) -> int:
             seat=str(args.seat),
             budget=settings.risk,
             mode="paper",
+            reserve_lamports=reserve,
         )
     except VerdictError as exc:
         return _refusal(verb, ApprovalError(exc.reason, exc.detail))

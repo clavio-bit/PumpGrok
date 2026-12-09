@@ -10,6 +10,8 @@ Session kills are a separate registry and are not cleared here.
 CLEAR and CONDITIONAL also require a fresh safety-report note for the mint.
 ``fee_program_creator`` and ``fee_program_unresolved`` are taken from that
 note. Caller flags may add those restrictions and cannot remove them.
+A fee-program creator cannot be recorded as CLEAR. An optional
+``reserve_lamports`` suffix stores the curve's real SOL at verdict time.
 
 The text shape is one line::
 
@@ -49,7 +51,8 @@ _LINE = re.compile(
     r"mint=(?P<mint>\S+) "
     r"at=(?P<at>\S+) "
     r"expires=(?P<expires>\S+) "
-    r"flags=(?P<flags>\S+)$"
+    r"flags=(?P<flags>\S+)"
+    r"(?: reserve_lamports=(?P<reserve>\d+))?$"
 )
 
 
@@ -72,6 +75,7 @@ class MintVerdict:
     at: str
     expires: str
     seat: str
+    reserve_lamports: int | None = None
 
     @property
     def fee_program_creator(self) -> bool:
@@ -100,11 +104,22 @@ def parse_flags(text: str) -> frozenset[str]:
     return parts
 
 
-def verdict_line(*, verdict: str, mint: str, at: str, expires: str, flags: frozenset[str]) -> str:
+def verdict_line(
+    *,
+    verdict: str,
+    mint: str,
+    at: str,
+    expires: str,
+    flags: frozenset[str],
+    reserve_lamports: int | None = None,
+) -> str:
     """The one line stored on the verdict note."""
-    return (
+    line = (
         f"RISK verdict={verdict} mint={mint} at={at} expires={expires} flags={format_flags(flags)}"
     )
+    if reserve_lamports is not None:
+        line += f" reserve_lamports={reserve_lamports}"
+    return line
 
 
 def parse_verdict_line(text: str) -> MintVerdict | None:
@@ -116,6 +131,7 @@ def parse_verdict_line(text: str) -> MintVerdict | None:
         flags = parse_flags(match.group("flags"))
     except ValueError:
         return None
+    reserve = match.group("reserve")
     return MintVerdict(
         mint=match.group("mint"),
         verdict=match.group("verdict"),
@@ -123,6 +139,7 @@ def parse_verdict_line(text: str) -> MintVerdict | None:
         at=match.group("at"),
         expires=match.group("expires"),
         seat=RISK_SEAT,
+        reserve_lamports=int(reserve) if reserve is not None else None,
     )
 
 
@@ -277,8 +294,13 @@ def record_risk_verdict(
     budget: RiskBudget,
     mode: str = "paper",
     stale_after_s: float = SAFETY_REPORT_STALE_S,
+    reserve_lamports: int | None = None,
 ) -> str:
-    """Append one risk-seat verdict. Returns the stored line."""
+    """Append one risk-seat verdict. Returns the stored line.
+
+    A fee-program creator is at most CONDITIONAL. CLEAR is refused when the
+    merged flags include ``fee_program_creator``.
+    """
     if mode != "paper":
         raise VerdictError("live_refused", "live mode is refused; paper only")
     acting = acting_risk_seat(seat)
@@ -301,7 +323,19 @@ def record_risk_verdict(
     if prior is not None and prior.verdict == "KILL" and verdict != "KILL":
         raise VerdictError("verdict_kill", f"RISK verdict for {mint} is KILL")
     flags = _flags_from_report(store, mint, verdict, flags, at, stale_after_s=stale_after_s)
-    line = verdict_line(verdict=verdict, mint=mint, at=at, expires=expires, flags=flags)
+    if verdict == "CLEAR" and FLAG_CREATOR in flags:
+        raise VerdictError(
+            "fee_program_clear",
+            "a fee-program creator is at most CONDITIONAL",
+        )
+    line = verdict_line(
+        verdict=verdict,
+        mint=mint,
+        at=at,
+        expires=expires,
+        flags=flags,
+        reserve_lamports=reserve_lamports,
+    )
     if parse_verdict_line(line) is None:
         raise VerdictError("bad_verdict", "verdict line did not parse")
     ensure_paper_genesis(store, budget)
@@ -309,7 +343,9 @@ def record_risk_verdict(
         ts_utc=at,
         source="paper",
         correlation_id="desk",
-        idempotency_key=f"risk-verdict|{mint}|{at}|{verdict}|{format_flags(flags)}",
+        idempotency_key=(
+            f"risk-verdict|{mint}|{at}|{verdict}|{format_flags(flags)}|{reserve_lamports}"
+        ),
         type="JournalNote",
         payload={
             "source": "paper",

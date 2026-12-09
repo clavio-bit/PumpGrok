@@ -590,7 +590,7 @@ def test_create_refuses_a_missing_or_killed_verdict_and_an_oversized_ticket(tmp_
                 creator_owner="system",
             )
         assert sized.value.reason == "size_cap"
-        _seed(store, clock, flags=frozenset({FLAG_CREATOR}))
+        _seed(store, clock, verdict="CONDITIONAL", flags=frozenset({FLAG_CREATOR}))
         with pytest.raises(ApprovalError) as fee:
             draft_ticket(
                 store,

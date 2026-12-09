@@ -1,0 +1,13 @@
+change_id: flow-checks-score-report
+proposed_by: bot-02-risk
+surface: contracts/tool-rosters/bot-05-rug.yaml
+surfaces: []
+breaking: false
+version: "1.2.0"
+previous_version: "1.1.0"
+summary: >-
+  safety.score_report accepts three more check ids: creator_flow,
+  funder_cluster, and curve_drawdown. Existing ids are unchanged.
+semantic_changes: []
+migration_note: ""
+acknowledgements: []
